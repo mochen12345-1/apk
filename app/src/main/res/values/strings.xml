@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">极速浏览器</string>
+    <string name="url_hint">输入网址或搜索关键词</string>
+    <string name="btn_go">打开</string>
+    <string name="btn_download">下载选中</string>
+    <string name="btn_copy">复制链接</string>
+    <string name="no_image">没有找到图片</string>
+    <string name="select_hint">请先选择图片</string>
+    <string name="download_start">开始下载...</string>
+    <string name="download_complete">下载完成</string>
+    <string name="copy_success">已复制到剪贴板</string>
+</resources>

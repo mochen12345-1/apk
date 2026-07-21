@@ -1,0 +1,617 @@
+﻿package com.viaimgdloader55;
+
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentValues;
+import android.content.Context;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.util.Log;
+import android.webkit.JavascriptInterface;
+import android.webkit.MimeTypeMap;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * JavaScript 桥接：原生图片下载，无弹窗
+ * 支持防盗链（动态 Referer/Cookie）和线程池并发限制（最多 3 个同时下载）
+ *
+ * 修复：
+ * - 替换 new Thread() 为 ExecutorService 线程池，防止线程爆炸 OOM
+ * - 移除 Semaphore，由线程池管理并发
+ * - 流式写入代替 ByteArrayOutputStream，防止大图 OOM
+ * - 用 CountDownLatch 替代轮询 watcher 线程
+ * - 添加 destroyed 标志，Activity 销毁后阻止回调
+ * - 下载前快照 currentUrl，避免中途切换页面 Referer 错乱
+ */
+public class ImageDownloadBridge {
+
+    private static final String TAG = "ImgDownloader";
+    private static final int MAX_CONCURRENT = 3;
+
+    private final ExecutorService executor = Executors.newFixedThreadPool(MAX_CONCURRENT);
+
+    private final Context context;
+    private final MainActivity mainActivity;
+    private final Callback callback;
+    private volatile String currentUrl = "";
+    private volatile boolean destroyed = false;
+
+    public interface Callback {
+        void onImageCountChanged(int total, int selected);
+        void onProgressChanged(int current, int total);
+        void onToast(String message);
+    }
+
+    public ImageDownloadBridge(MainActivity activity, Callback cb) {
+        this.context = activity;
+        this.mainActivity = activity;
+        this.callback = cb;
+    }
+
+    /** 更新当前页面 URL（由 MainActivity 在页面加载时调用） */
+    public void setCurrentUrl(String url) {
+        this.currentUrl = url;
+    }
+
+    /** 获取当前页面 URL */
+    public String getCurrentUrl() {
+        return currentUrl;
+    }
+
+    /** 在 Activity 销毁时调用，停止所有下载并阻止回调 */
+    public void onDestroy() {
+        destroyed = true;
+        executor.shutdownNow();
+        try {
+            if (!executor.awaitTermination(3, TimeUnit.SECONDS)) {
+                Log.w(TAG, "下载线程池未能在 3 秒内完全停止");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** JS 调用：Toast 提示 */
+    @JavascriptInterface
+    public void onToast(String msg) {
+        if (destroyed) return;
+        mainActivity.runOnUiThread(() -> {
+            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    /** JS 调用：显示看图模式（扫描结果由 JS 传入，原生弹出画廊） */
+    @JavascriptInterface
+    public void showGallery(String json) {
+        if (destroyed) return;
+        mainActivity.onShowGallery(json);
+    }
+
+    /** JS 调用：画廊已关闭（无操作，入口改为长按菜单） */
+    @JavascriptInterface
+    public void onGalleryClosed() {
+        // no-op: 已移除 FAB 按钮
+    }
+
+    /** JS 调用：保存密码 */
+    @JavascriptInterface
+    public void savePassword(String domain, String uField, String uValue, String pField, String pValue) {
+        mainActivity.onSavePassword(domain, uField, uValue, pField, pValue);
+    }
+
+    /** JS 调用：复制文本 */
+    @JavascriptInterface
+    public void copyUrls(String text) {
+        ClipboardManager cm = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
+        cm.setPrimaryClip(ClipData.newPlainText("urls", text));
+        callback.onToast("已复制 " + text.split("\n").length + " 个链接");
+    }
+
+    /** JS 调用：批量下载（线程池并发，最多 3 个同时下载） */
+    @JavascriptInterface
+    public void startBatchDownload(String jsonStr) {
+        if (destroyed) return;
+        try {
+            JSONArray arr = new JSONArray(jsonStr);
+            int total = arr.length();
+            if (total == 0) { callback.onToast("没有可下载的图片"); return; }
+            callback.onToast("开始下载 " + total + " 张...");
+            callback.onProgressChanged(0, total);
+
+            final CountDownLatch latch = new CountDownLatch(total);
+            final AtomicInteger done = new AtomicInteger(0);
+            final AtomicInteger success = new AtomicInteger(0);
+            // 快照当前 URL，确保所有下载使用同一 Referer
+            final String snapshotUrl = currentUrl;
+
+            for (int i = 0; i < arr.length(); i++) {
+                final int idx = i;
+                final JSONObject obj = arr.getJSONObject(i);
+                String url = obj.optString("url", "");
+                // 跳过非 HTTP 协议的 URL（data:, blob: 等）
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    int d = done.incrementAndGet();
+                    if (!destroyed) {
+                        final int finD = d;
+                        mainActivity.runOnUiThread(() -> callback.onProgressChanged(finD, total));
+                    }
+                    latch.countDown();
+                    continue;
+                }
+                final String finalUrl = url;
+                executor.submit(() -> {
+                    boolean ok = false;
+                    try {
+                        String name = obj.optString("name", "image_" + idx + ".png");
+                        ok = downloadImage(finalUrl, name, snapshotUrl);
+                    } catch (Exception e) {
+                        Log.e(TAG, "下载失败", e);
+                    } finally {
+                        if (ok) success.incrementAndGet();
+                        int d = done.incrementAndGet();
+                        if (!destroyed) {
+                            mainActivity.runOnUiThread(() -> callback.onProgressChanged(d, total));
+                        }
+                        latch.countDown();
+                    }
+                });
+            }
+
+            // 等待所有下载完成（最多 5 分钟超时）
+            new Thread(() -> {
+                try {
+                    boolean finished = latch.await(5, TimeUnit.MINUTES);
+                    if (!destroyed) {
+                        final int c = done.get();
+                        final int s = success.get();
+                        final String savePath = getSaveLocationDescription();
+                        mainActivity.runOnUiThread(() -> {
+                            if (!finished) {
+                                callback.onToast("⏰ 下载超时 (" + c + "/" + total + " 张) (保存到: " + savePath + ")");
+                            } else if (s == 0) {
+                                callback.onToast("❌ 下载失败，" + (total - c) + " 张被跳过 (保存到: " + savePath + ")。请检查: 1)网页是否允许图片外链 2)手机存储空间是否充足");
+                            } else {
+                                callback.onToast("✅ 下载完成！" + s + "/" + total + " 张成功 (保存到: " + savePath + ")");
+                            }
+                        });
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }, "DownloadWatcher").start();
+
+        } catch (Exception e) {
+            Log.e(TAG, "批量下载失败", e);
+            if (!destroyed) callback.onToast("下载失败: " + e.getMessage());
+        }
+    }
+
+    /** 下载单张图片（带防盗链头，流式写入防 OOM，失败自动重试一次） */
+    private boolean downloadImage(String urlStr, String fileName, String referer) {
+        // 首次下载
+        boolean success = doDownload(urlStr, fileName, referer, false);
+        if (success) return true;
+        // 失败后等待 1 秒自动重试一次
+        try { Thread.sleep(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+        return doDownload(urlStr, fileName, referer, true);
+    }
+
+        /** 根据文件名检测 MIME 类型 */
+    private String detectMimeType(String fileName) {
+        String ext = "";
+        int dot = fileName.lastIndexOf('.');
+        if (dot >= 0 && dot < fileName.length() - 1) {
+            ext = fileName.substring(dot + 1).toLowerCase();
+        }
+        // 常见图片扩展名直接映射（比 MimeTypeMap 更全面）
+        switch (ext) {
+            case "jpg": case "jpeg": return "image/jpeg";
+            case "png": return "image/png";
+            case "gif": return "image/gif";
+            case "webp": return "image/webp";
+            case "bmp": return "image/bmp";
+            case "avif": return "image/avif";
+            case "svg": case "svgz": return "image/svg+xml";
+            case "ico": return "image/x-icon";
+            case "heif": case "heic": return "image/heif";
+            default:
+                String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                return mime != null ? mime : "image/png";
+        }
+    }
+
+    /** 执行单次下载（MediaStore URI 使用局部变量，线程安全）
+     *
+     *  修复要点（针对 MIUI / Android 13）：
+     *  - MediaStore.Images 优先于 Downloads（MIUI 对 Downloads 收藏集支持不佳）
+     *  - 动态 MIME 类型检测（MIUI 对 MIME 不匹配拒绝写入）
+     *  - 多路径兜底（Images → Downloads → DCIM → 文件降级）
+     *  - 写入后 MediaScanner 扫描确保图库可见
+     *  - 避免使用 Android/data 目录（Android 11+ 文件管理器无法访问）
+     */
+    private boolean doDownload(String urlStr, String fileName, String referer, boolean isRetry) {
+        HttpURLConnection conn = null;
+        InputStream in = null;
+        OutputStream out = null;
+        Uri localPendingUri = null;
+        String saveMethod = "未知";
+        try {
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(30000);
+            conn.setReadTimeout(60000);
+            conn.setInstanceFollowRedirects(true);
+
+            String ref = (referer != null && !referer.isEmpty()) ? referer : urlStr;
+            conn.setRequestProperty("Referer", ref);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.144 Mobile Safari/537.36");
+            conn.setRequestProperty("Accept", "image/avif,image/webp,image/apng,image/png,image/jpeg,*/*");
+            conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+            conn.setRequestProperty("Origin", getOrigin(ref));
+            try {
+                String cookie = android.webkit.CookieManager.getInstance().getCookie(urlStr);
+                if (cookie != null && !cookie.isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookie);
+                }
+            } catch (Exception ignored) {}
+            conn.connect();
+
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                Log.w(TAG, "HTTP " + code + " for " + urlStr + (isRetry ? " (重试)" : ""));
+                if (!isRetry) return false;
+                if (!destroyed) callback.onToast("下载失败: HTTP " + code);
+                return false;
+            }
+
+            in = conn.getInputStream();
+
+            // 动态检测 MIME 类型
+            String mimeType = detectMimeType(fileName);
+            // 尝试从 HTTP 响应头获取更准确的 MIME
+            String responseMime = conn.getContentType();
+            if (responseMime != null && responseMime.startsWith("image/")) {
+                mimeType = responseMime.split(";")[0].trim();
+            }
+
+            // ── 多策略保存 ──
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // Android 10+: MediaStore 多策略兜底（线程安全，无共享可变状态）
+                MediaStoreResult msResult = tryAllMediaStoreStrategies(fileName, mimeType);
+                if (msResult != null) {
+                    out = msResult.outputStream;
+                    localPendingUri = msResult.uri;
+                    saveMethod = msResult.uri.toString();
+                } else {
+                    saveMethod = "FileSystem";
+                    out = openFileOutputStream(fileName);
+                }
+            } else {
+                // Android 9-: 文件系统写入
+                saveMethod = "FileSystem";
+                out = openFileOutputStream(fileName);
+            }
+
+            if (out == null) {
+                Log.e(TAG, "所有保存策略均失败: " + fileName);
+                if (!isRetry && !destroyed) { return false; }
+                if (!destroyed) callback.onToast("保存失败: 无法创建输出文件 (" + saveMethod + ")");
+                return false;
+            }
+
+            // 流式写入
+            byte[] buf = new byte[16384];
+            int n;
+            long totalBytes = 0;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+                totalBytes += n;
+            }
+            out.close();
+            out = null;
+
+            // 清除 IS_PENDING 标记，使文件在图库/文件管理器中可见
+            final Uri finalPendingUri = localPendingUri;
+            if (finalPendingUri != null) {
+                clearPendingFlag(finalPendingUri);
+            }
+
+            // 额外 MediaScanner 扫描确保文件出现在图库
+            if (finalPendingUri != null) {
+                try {
+                    final String finalPath = getFilePathFromUri(finalPendingUri);
+                    if (finalPath != null) {
+                        android.media.MediaScannerConnection.scanFile(context,
+                            new String[]{finalPath}, new String[]{mimeType}, null);
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            Log.i(TAG, "✅ 下载成功 " + totalBytes + " bytes → " + fileName + " (" + saveMethod + ")");
+            return true;
+
+        } catch (Exception e) {
+            Log.e(TAG, "Download error: " + urlStr + (isRetry ? " (重试)" : ""), e);
+            if (isRetry && !destroyed) {
+                callback.onToast("下载失败: " + e.getMessage());
+            }
+            return false;
+        } finally {
+            try { if (in != null) in.close(); } catch (Exception ignored) {}
+            try { if (out != null) out.close(); } catch (Exception ignored) {}
+            if (localPendingUri != null) {
+                clearPendingFlag(localPendingUri);
+            }
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * MediaStore 保存结果 — 持有 OutputStream 和对应的 Uri
+     * 替代共享字段 pendingUriForCleanup，彻底解决线程安全问题
+     */
+    private static class MediaStoreResult {
+        final OutputStream outputStream;
+        final Uri uri;
+        MediaStoreResult(OutputStream os, Uri u) { this.outputStream = os; this.uri = u; }
+    }
+
+    /** 尝试通过 MediaStore.Images 保存到指定相对路径 */
+    private MediaStoreResult tryMediaStoreImages(String fileName, String mimeType, String relativePath, boolean usePending) {
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Images.Media.DISPLAY_NAME, fileName);
+            cv.put(MediaStore.Images.Media.MIME_TYPE, mimeType);
+            // ⚠️ 注意: MediaStore.Images.Media.TITLE/"title" 列在 API 29+ 已被移除！
+            // 放入不存在的列会导致 insert() 返回 null（红米K40 Android13 必现）
+            if (usePending) {
+                cv.put(MediaStore.Images.Media.IS_PENDING, 1);
+            }
+            cv.put(MediaStore.Images.Media.RELATIVE_PATH, relativePath);
+
+            // 使用 getContentUri("external") 兼容所有 API 级别
+            // VOLUME_EXTERNAL_PRIMARY 在部分 MIUI 版本上不识别
+            Uri uri = context.getContentResolver().insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) {
+                Log.w(TAG, "MediaStore.Images/EXTERNAL_CONTENT_URI insert 返回 null (" + relativePath + ")");
+                // 尝试使用 VOLUME_EXTERNAL_PRIMARY（API 30+）
+                if (Build.VERSION.SDK_INT >= 30) {
+                    Uri primaryUri = context.getContentResolver().insert(
+                        MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), cv);
+                    if (primaryUri == null) {
+                        Log.w(TAG, "MediaStore.Images/VOLUME_EXTERNAL_PRIMARY 也返回 null");
+                        return null;
+                    }
+                    uri = primaryUri;
+                } else {
+                    return null;
+                }
+            }
+            OutputStream os = context.getContentResolver().openOutputStream(uri);
+            if (os == null) {
+                Log.w(TAG, "MediaStore.Images openOutputStream 返回 null (" + relativePath + ")");
+                return null;
+            }
+            Log.d(TAG, "MediaStore.Images(" + relativePath + ") → " + uri);
+            return new MediaStoreResult(os, uri);
+        } catch (Exception e) {
+            Log.w(TAG, "MediaStore.Images 失败 (" + relativePath + ")", e);
+            return null;
+        }
+    }
+
+    /** 尝试通过 MediaStore.Downloads 保存 */
+    private MediaStoreResult tryMediaStoreDownloads(String fileName, String mimeType, boolean usePending) {
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+            cv.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+            if (usePending) {
+                cv.put(MediaStore.Downloads.IS_PENDING, 1);
+            }
+            cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/ImageDownloader");
+
+            Uri uri = context.getContentResolver().insert(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    uri = context.getContentResolver().insert(
+                        MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), cv);
+                }
+                if (uri == null) return null;
+            }
+            OutputStream os = context.getContentResolver().openOutputStream(uri);
+            if (os == null) return null;
+            Log.d(TAG, "MediaStore.Downloads → " + uri);
+            return new MediaStoreResult(os, uri);
+        } catch (Exception e) {
+            Log.w(TAG, "MediaStore.Downloads 失败", e);
+            return null;
+        }
+    }
+
+    /** 清除 MediaStore 文件的 IS_PENDING 标志 */
+    private void clearPendingFlag(Uri uri) {
+        try {
+            ContentValues vals = new ContentValues();
+            vals.put("is_pending", 0);
+            context.getContentResolver().update(uri, vals, null, null);
+        } catch (Exception ignored) {}
+    }
+
+    /** 从 MediaStore URI 尝试获取文件路径（用于扫描） */
+    private String getFilePathFromUri(Uri uri) {
+        if (uri == null) return null;
+        try {
+            String[] projection = {"_data"};
+            var cursor = context.getContentResolver().query(uri, projection, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                String path = cursor.getString(0);
+                cursor.close();
+                return path;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /** 尝试所有 MediaStore 策略，返回第一个成功的 {OutputStream, Uri}
+     *
+     *  策略顺序说明（MIUI 14 / Android 13 红米K40 实测）：
+     *  - Pictures + 子目录: 标准 Android 方式，多数设备可用
+     *  - 不带 IS_PENDING: MIUI 对 PENDING 状态处理有 bug
+     *  - DCIM + 子目录: 部分 MIUI 只认 DCIM 目录
+     *  - 不带 RELATIVE_PATH: 部分 MIUI 无法创建子目录
+     *  - Pictures 根目录: 最后尝试不建子目录
+     *  - Downloads: 统一收藏集，MIUI 支持较差但留做兜底
+     */
+    private MediaStoreResult tryAllMediaStoreStrategies(String fileName, String mimeType) {
+        MediaStoreResult r;
+
+        // ── A: Pictures/ImageDownloader ──
+        r = tryMediaStoreImages(fileName, mimeType,
+            Environment.DIRECTORY_PICTURES + "/ImageDownloader", true);
+        if (r != null) return r;
+        r = tryMediaStoreImages(fileName, mimeType,
+            Environment.DIRECTORY_PICTURES + "/ImageDownloader", false);
+        if (r != null) return r;
+
+        // ── B: DCIM/ImageDownloader ──
+        r = tryMediaStoreImages(fileName, mimeType,
+            Environment.DIRECTORY_DCIM + "/ImageDownloader", true);
+        if (r != null) return r;
+        r = tryMediaStoreImages(fileName, mimeType,
+            Environment.DIRECTORY_DCIM + "/ImageDownloader", false);
+        if (r != null) return r;
+
+        // ── C: 不带 RELATIVE_PATH（MIUI 无法创建子目录时兜底） ──
+        r = tryMediaStoreImagesNoRelativePath(fileName, mimeType, true);
+        if (r != null) return r;
+        r = tryMediaStoreImagesNoRelativePath(fileName, mimeType, false);
+        if (r != null) return r;
+
+        // ── D: Pictures 根目录 ──
+        r = tryMediaStoreImages(fileName, mimeType,
+            Environment.DIRECTORY_PICTURES, false);
+        if (r != null) return r;
+
+        // ── E: Downloads ──
+        r = tryMediaStoreDownloads(fileName, mimeType, true);
+        if (r != null) return r;
+        r = tryMediaStoreDownloads(fileName, mimeType, false);
+        if (r != null) return r;
+
+        return null;
+    }
+
+    /** 不带 RELATIVE_PATH 的 MediaStore.Images 插入（部分 MIUI 无法创建自定义子目录） */
+    private MediaStoreResult tryMediaStoreImagesNoRelativePath(String fileName, String mimeType, boolean usePending) {
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Images.Media.DISPLAY_NAME, fileName);
+            cv.put(MediaStore.Images.Media.MIME_TYPE, mimeType);
+            if (usePending) {
+                cv.put(MediaStore.Images.Media.IS_PENDING, 1);
+            }
+            // ⚠️ 不设置 RELATIVE_PATH，让系统决定默认位置（通常是 DCIM/Camera）
+
+            Uri uri = context.getContentResolver().insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null && Build.VERSION.SDK_INT >= 30) {
+                uri = context.getContentResolver().insert(
+                    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), cv);
+            }
+            if (uri == null) return null;
+            OutputStream os = context.getContentResolver().openOutputStream(uri);
+            if (os == null) return null;
+            Log.d(TAG, "MediaStore.Images(默认路径) → " + uri);
+            return new MediaStoreResult(os, uri);
+        } catch (Exception e) {
+            Log.w(TAG, "MediaStore.Images 失败 (默认路径)", e);
+            return null;
+        }
+    }
+
+    /** 通过文件系统创建输出流（多路径兜底 + MediaStore 扫描） */
+    private OutputStream openFileOutputStream(String fileName) throws Exception {
+        File dir = null;
+        // 策略1: 公共 Pictures 目录
+        try {
+            dir = new File(Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_PICTURES), "ImageDownloader");
+        } catch (Exception e) { dir = null; }
+        // 策略2: 公共 Downloads 目录
+        if (dir == null || (!dir.exists() && !dir.mkdirs())) {
+            try {
+                dir = new File(Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS), "ImageDownloader");
+            } catch (Exception e) { dir = null; }
+        }
+        // 策略3: App 外部文件目录（Android 11+ 文件管理器不可见，最后兜底）
+        if (dir == null || (!dir.exists() && !dir.mkdirs())) {
+            try {
+                dir = new File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "ImageDownloader");
+                if (!dir.exists()) dir.mkdirs();
+            } catch (Exception e) { dir = null; }
+        }
+        if (dir == null || !dir.exists()) {
+            Log.e(TAG, "所有文件系统目录均无法创建");
+            return null;
+        }
+        File file = new File(dir, fileName);
+        FileOutputStream fos = new FileOutputStream(file);
+        // 通知系统扫描，让文件在图库中可见
+        try {
+            String mime = detectMimeType(fileName);
+            android.media.MediaScannerConnection.scanFile(context,
+                new String[]{file.getAbsolutePath()}, new String[]{mime}, null);
+        } catch (Exception ignored) {}
+        Log.i(TAG, "文件保存到: " + file.getAbsolutePath());
+        return fos;
+    }
+
+    /** 获取图片保存路径描述 */
+    public String getSaveLocationDescription() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                return "Pictures/ImageDownloader（图库中可见）";
+            }
+            File dir = new File(Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_PICTURES), "ImageDownloader");
+            if (dir.exists()) return dir.getAbsolutePath();
+            dir = new File(Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS), "ImageDownloader");
+            if (dir.exists()) return dir.getAbsolutePath();
+        } catch (Exception ignored) {}
+        return "Pictures/ImageDownloader";
+    }
+
+    /** 从 URL 提取 Origin */
+    private String getOrigin(String urlStr) {
+        if (urlStr == null || urlStr.isEmpty()) return "";
+        try {
+            java.net.URL url = new java.net.URL(urlStr);
+            return url.getProtocol() + "://" + url.getHost();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+}
