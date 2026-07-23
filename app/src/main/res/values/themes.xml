@@ -5,9 +5,9 @@
         <item name="colorPrimaryDark">#5A6FD6</item>
         <item name="colorAccent">#7C8DFF</item>
         <item name="colorControlNormal">#B0B0B0</item>
-        <item name="android:windowBackground">#121212</item>
-        <item name="android:statusBarColor">#1A1A2E</item>
-        <item name="android:navigationBarColor">#1A1A2E</item>
+        <item name="android:windowBackground">#0F0F1A</item>
+        <item name="android:statusBarColor">#0D0D1A</item>
+        <item name="android:navigationBarColor">#0D0D1A</item>
         <item name="alertDialogTheme">@style/AlertDialogDark</item>
     </style>
 
@@ -21,9 +21,10 @@
     <style name="AlertDialogDark" parent="Theme.AppCompat.Dialog.Alert">
         <item name="colorPrimary">#7C8DFF</item>
         <item name="colorAccent">#7C8DFF</item>
-        <item name="android:background">#1E1E1E</item>
+        <item name="android:background">#1E1E2E</item>
+        <item name="android:backgroundDimEnabled">true</item>
         <item name="android:textColor">#E6E6E6</item>
         <item name="android:textColorPrimary">#E6E6E6</item>
-        <item name="android:windowBackground">#1E1E1E</item>
+        <item name="android:windowBackground">#1E1E2E</item>
     </style>
 </resources>

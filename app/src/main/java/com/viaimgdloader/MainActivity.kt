@@ -1622,7 +1622,7 @@ class MainActivity : AppCompatActivity() {
     private fun showAboutDialog() {
         AlertDialog.Builder(this)
             .setTitle("关于")
-            .setMessage("VIA 风格极速浏览器 v5.3\n\n" +
+            .setMessage("VIA 风格极速浏览器 v5.7\n\n" +
                 "基于 WebView 的极简浏览器\n" +
                 "支持批量图片下载/看图模式\n\n" +
                 "图片保存位置:\nDownload/K40Browser/")

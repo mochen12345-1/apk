@@ -19,11 +19,11 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.viaimgdloader56"
+        applicationId = "com.viaimgdloader57"
         minSdk = 21
         targetSdk = 34
-        versionCode = 56
-        versionName = "5.6"
+        versionCode = 57
+        versionName = "5.7"
     }
 
     signingConfigs {

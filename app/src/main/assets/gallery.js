@@ -1085,14 +1085,14 @@
             .via-header-title { display:flex; align-items:center; gap:8px; font-weight:600; font-size:15px; color:#E6E6E6; }
             .via-header-actions { display:flex; gap:6px; }
 
-            .via-btn { border:none; border-radius:6px; cursor:pointer; font-size:13px; font-weight:500;
-                transition:opacity .15s; touch-action:manipulation; }
-            .via-btn:active { opacity:.7; }
-            .via-btn-sm { padding:6px 12px; background:rgba(255,255,255,0.1); color:#ccc; font-size:14px; line-height:1; }
-            .via-btn-close { background:rgba(255,255,255,0.1); }
-            .via-download-btn { flex:2; background:#7C8DFF; color:#fff; padding:12px; font-size:14px; border-radius:8px; }
-            .via-btn-secondary { flex:1; background:rgba(255,255,255,0.08); color:#aaa; padding:12px; font-size:14px; }
-            .via-btn-primary { background:#7C8DFF; color:#fff; padding:8px 16px; font-size:13px; }
+            .via-btn { border:none; border-radius:10px; cursor:pointer; font-size:13px; font-weight:500;
+                transition:all .2s ease; touch-action:manipulation; }
+            .via-btn:active { transform:scale(0.96); opacity:.8; }
+            .via-btn-sm { padding:6px 14px; background:rgba(255,255,255,0.08); color:#ccc; font-size:14px; line-height:1; }
+            .via-btn-close { background:rgba(255,255,255,0.08); }
+            .via-download-btn { flex:2; background:#7C8DFF; color:#fff; padding:12px; font-size:14px; border-radius:10px; font-weight:600; }
+            .via-btn-secondary { flex:1; background:rgba(255,255,255,0.06); color:#aaa; padding:12px; font-size:14px; }
+            .via-btn-primary { background:#7C8DFF; color:#fff; padding:8px 16px; font-size:13px; border-radius:10px; }
 
             .via-toolbar { padding:6px 10px 8px; flex-shrink:0; background:rgba(255,255,255,0.02); }
             .via-filter-group { display:flex; gap:6px; }
