@@ -74,6 +74,8 @@ class MainActivity : AppCompatActivity() {
                 defaultCrashHandler?.uncaughtException(thread, throwable)
             }
         }
+
+        private var cachedGalleryJs: String? = null
     }
 
     private lateinit var webView: WebView
@@ -95,6 +97,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnTab: ImageButton
     private lateinit var btnBookmark: Button
     private lateinit var btnBottomSettings: Button
+    private lateinit var btnGallery: ImageButton
     private lateinit var tvBadge: TextView
     private lateinit var videoProgressOverlay: LinearLayout
     private lateinit var videoProgress: ProgressBar
@@ -117,7 +120,7 @@ class MainActivity : AppCompatActivity() {
     private var lastPageUrl: String = ""
     private var currentTabId: String = ""
     private var downloadIdPending: Long = -1L
-    private val interceptedVideoUrls = java.util.Collections.synchronizedList(mutableListOf<String>())
+    private val interceptedVideoUrls = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
 
     private lateinit var imageViewer: FrameLayout
     private lateinit var ivFullImage: ImageView
@@ -157,10 +160,11 @@ class MainActivity : AppCompatActivity() {
                     Log.d(TAG, "bgPicker picked uri=$uri")
                     try {
                         contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        prefs.edit().putString(PREF_BG_URI, uri.toString()).apply()
                     } catch (e: Exception) {
-                        Log.w(TAG, "takePersistableUriPermission failed", e)
+                        Log.w(TAG, "takePersistableUriPermission failed, not saving URI", e)
+                        Toast.makeText(this, "无法获取持久化读取权限，请重新选择", Toast.LENGTH_SHORT).show()
                     }
-                    prefs.edit().putString(PREF_BG_URI, uri.toString()).apply()
                     applyBackground()
                 }
             }
@@ -191,6 +195,7 @@ class MainActivity : AppCompatActivity() {
         btnTab = findViewById(R.id.btnTab)
         btnBookmark = findViewById(R.id.btnBookmark)
         btnBottomSettings = findViewById(R.id.btnBottomSettings)
+        btnGallery = findViewById(R.id.btnGallery)
         tvBadge = findViewById(R.id.tvBadge)
         videoProgressOverlay = findViewById(R.id.videoProgressOverlay)
         videoProgress = findViewById(R.id.videoProgress)
@@ -256,6 +261,12 @@ class MainActivity : AppCompatActivity() {
                             progressLayout.visibility = View.GONE
                         }
                     }
+                    // 推送进度到 JS 画廊（实时进度条）
+                    try {
+                        webView.evaluateJavascript(
+                            "if(window.__viaGallery&&window.__viaGallery.updateProgress)" +
+                            "window.__viaGallery.updateProgress($current,$total)", null)
+                    } catch (_: Exception) {}
                 }
             }
 
@@ -571,18 +582,27 @@ class MainActivity : AppCompatActivity() {
         try {
             val bt = prefs.getInt("bigThreshold", 400)
             val bo = prefs.getBoolean("bigOnly", false)
+            val gc = prefs.getInt("gridColumns", 3)
+            val gs = prefs.getInt("groupSize", 9)
+            val ad = prefs.getBoolean("autoDownload", false)
             v.evaluateJavascript(
-                "(function(){window.__viaConfig={bigThreshold:$bt,bigOnly:$bo};})()", null)
+                "(function(){window.__viaConfig={bigThreshold:$bt,bigOnly:$bo,gridColumns:$gc,groupSize:$gs,autoDownload:$ad};})()", null)
 
-            val inputStream = assets.open("gallery.js")
-            val baos = ByteArrayOutputStream()
-            val buf = ByteArray(4096)
-            var n: Int
-            while (inputStream.read(buf).also { n = it } != -1) baos.write(buf, 0, n)
-            inputStream.close()
-            val js = baos.toString("UTF-8")
+            // 缓存 gallery.js 避免每次页面加载时读 UI 线程 IO
+            var js = cachedGalleryJs
+            if (js == null) {
+                val inputStream = assets.open("gallery.js")
+                val baos = ByteArrayOutputStream()
+                val buf = ByteArray(4096)
+                var n: Int
+                while (inputStream.read(buf).also { n = it } != -1) baos.write(buf, 0, n)
+                inputStream.close()
+                js = baos.toString("UTF-8")
+                cachedGalleryJs = js
+            }
+            // 重置画廊状态（页面初次加载或 Tab 切换时都能重新初始化）
             v.evaluateJavascript(
-                "(function(){if(window.__viaGalleryLoaded)return;window.__viaGalleryLoaded=true;$js})()", null)
+                "(function(){window.__viaGalleryLoaded=true;$js})()", null)
             v.evaluateJavascript(
                 "(function(){" +
                 "function scanVideos(){" +
@@ -630,8 +650,11 @@ class MainActivity : AppCompatActivity() {
     private fun detectImagesAndShow() {
         val bt = prefs.getInt("bigThreshold", 400)
         val bo = prefs.getBoolean("bigOnly", false)
+        val gc = prefs.getInt("gridColumns", 3)
+        val gs = prefs.getInt("groupSize", 9)
+        val ad = prefs.getBoolean("autoDownload", false)
         webView.evaluateJavascript(
-            "(function(){window.__viaConfig={bigThreshold:$bt,bigOnly:$bo};})()", null)
+            "(function(){window.__viaConfig={bigThreshold:$bt,bigOnly:$bo,gridColumns:$gc,groupSize:$gs,autoDownload:$ad};})()", null)
         webView.evaluateJavascript(
             "(function(){" +
             "  if(window.__viaGallery){" +
@@ -759,9 +782,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun onSavePassword(domain: String, uField: String, uValue: String, pField: String, pValue: String) {
-        passwordManager.saveCredentials(domain, uField, uValue, pField, pValue)
         runOnUiThread {
-            Toast.makeText(this, "登录信息已保存", Toast.LENGTH_SHORT).show()
+            AlertDialog.Builder(this)
+                .setTitle("保存登录信息")
+                .setMessage("是否保存「$domain」的登录信息？")
+                .setPositiveButton("保存") { _, _ ->
+                    passwordManager.saveCredentials(domain, uField, uValue, pField, pValue)
+                    Toast.makeText(this, "登录信息已保存", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("不保存", null)
+                .show()
         }
     }
 
@@ -811,6 +841,7 @@ class MainActivity : AppCompatActivity() {
         btnTab.setOnClickListener { showTabDialog() }
         btnBookmark.setOnClickListener { toggleBookmark() }
         btnBottomSettings.setOnClickListener { showSettingsDialog() }
+        btnGallery.setOnClickListener { detectImagesAndShow() }
         btnVideoDownload.setOnClickListener {
             if (currentVideoUrl != null && currentVideoUrl!!.startsWith("http")) {
                 downloadVideo(currentVideoUrl!!)
@@ -909,6 +940,9 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = FrameLayout.LayoutParams(thumbW, thumbH)
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 try {
+                    // 回收旧 Bitmap 防止泄漏
+                    val oldBmp = drawable?.let { if (it is android.graphics.drawable.BitmapDrawable) it.bitmap else null }
+                    if (oldBmp != null && !oldBmp.isRecycled) oldBmp.recycle()
                     val bmp = Bitmap.createBitmap(thumbW, thumbH, Bitmap.Config.ARGB_8888)
                     val c = Canvas(bmp)
                     tab.webView.draw(c)
@@ -996,6 +1030,8 @@ class MainActivity : AppCompatActivity() {
         urlInput.setText(tab.url)
         updateNavButtons()
         updateBadge()
+        // 切换 Tab 后重新注入画廊脚本，确保新 WebView 有 gallery.js
+        setupImageCollector(webView)
     }
 
     private fun closeCurrentTab() {
@@ -1020,8 +1056,12 @@ class MainActivity : AppCompatActivity() {
         for (i in container.childCount - 1 downTo 0) {
             val child = container.getChildAt(i)
             if (child is WebView) {
-                container.removeView(child)
-                child.destroy()
+                // 只销毁不被 TabManager 追踪的 WebView
+                val isTracked = tabManager.allTabs.any { it.webView === child }
+                if (!isTracked) {
+                    container.removeView(child)
+                    child.destroy()
+                }
             }
         }
     }
@@ -1084,11 +1124,10 @@ class MainActivity : AppCompatActivity() {
         newWebView.addJavascriptInterface(downloadBridge, "Android")
         setupLongPressListener(newWebView)
 
-        if (currentTabId.isNotEmpty()) {
-            tabManager.getTab(currentTabId)?.let { oldTab ->
-                oldTab.webView.stopLoading()
-                oldTab.webView.removeJavascriptInterface("Android")
-            }
+        // 关闭旧 Tab 防止 WebView 泄漏（每次导航创建新 WebView 时）
+        val oldTabId = currentTabId
+        if (oldTabId.isNotEmpty()) {
+            tabManager.closeTab(oldTabId)
         }
 
         val container = findViewById<FrameLayout>(R.id.webViewContainer)
@@ -1218,6 +1257,11 @@ class MainActivity : AppCompatActivity() {
     private fun checkInterceptVideo(url: String) {
         if (url.startsWith("http") && !interceptedVideoUrls.contains(url)) {
             interceptedVideoUrls.add(url)
+            // 限制上限 200 条，防止无限增长
+            if (interceptedVideoUrls.size > 200) {
+                val iter = interceptedVideoUrls.iterator()
+                if (iter.hasNext()) { iter.next(); iter.remove() }
+            }
             Log.d(TAG, "Intercepted URL: $url")
         }
     }
@@ -1257,7 +1301,9 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {}
             }
 
-            val combined = (allUrls + interceptedVideoUrls.toList()).distinct()
+            val combined = synchronized(interceptedVideoUrls) {
+                (allUrls + interceptedVideoUrls.toList()).distinct()
+            }
             if (combined.isEmpty()) {
                 if (currentVideoUrl != null) {
                     downloadVideo(currentVideoUrl!!)
@@ -1448,23 +1494,31 @@ class MainActivity : AppCompatActivity() {
     private fun showGallerySettingsDialog() {
         val currentBo = prefs.getBoolean("bigOnly", false)
         val currentBt = prefs.getInt("bigThreshold", 400)
+        val currentGc = prefs.getInt("gridColumns", 3)
+        val currentGs = prefs.getInt("groupSize", 9)
+        val currentAd = prefs.getBoolean("autoDownload", false)
         val thValues = intArrayOf(200, 400, 600, 800, 1000)
+        val gcValues = intArrayOf(2, 3, 4)
+        val gsValues = intArrayOf(6, 9, 12)
         var thIdx = thValues.indexOf(currentBt).coerceAtLeast(0)
         val selectedThreshold = intArrayOf(thIdx)
         val selectedBigOnly = booleanArrayOf(currentBo)
+        val selectedGcIdx = intArrayOf(gcValues.indexOf(currentGc).coerceAtLeast(1))
+        val selectedGsIdx = intArrayOf(gsValues.indexOf(currentGs).coerceAtLeast(1))
+        val selectedAutoDl = booleanArrayOf(currentAd)
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(60, 20, 60, 20)
         }
 
+        // ── 显示模式 ──
         layout.addView(TextView(this).apply {
             text = "显示模式"
             textSize = 16f
             setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(0xFFE6E6E6.toInt())
         })
-
         val modeGroup = RadioGroup(this)
         val modes = arrayOf("分类浏览（全部/大图/小图）", "只看大图（无 Tab）")
         modes.forEachIndexed { i, mode ->
@@ -1477,16 +1531,15 @@ class MainActivity : AppCompatActivity() {
         modeGroup.check(if (currentBo) 1001 else 1000)
         modeGroup.setOnCheckedChangeListener { _, id -> selectedBigOnly[0] = id == 1001 }
         layout.addView(modeGroup)
+        layout.addView(Space(this), LinearLayout.LayoutParams(1, 20))
 
-        layout.addView(Space(this), LinearLayout.LayoutParams(1, 30))
-
+        // ── 大图界限 ──
         layout.addView(TextView(this).apply {
             text = "大图界限"
             textSize = 16f
             setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(0xFFE6E6E6.toInt())
         })
-
         val thGroup = RadioGroup(this)
         val thItems = arrayOf("200pt", "400pt", "600pt", "800pt", "1000pt")
         thItems.forEachIndexed { i, item ->
@@ -1499,6 +1552,56 @@ class MainActivity : AppCompatActivity() {
         thGroup.check(thIdx + 2000)
         thGroup.setOnCheckedChangeListener { _, id -> selectedThreshold[0] = id - 2000 }
         layout.addView(thGroup)
+        layout.addView(Space(this), LinearLayout.LayoutParams(1, 20))
+
+        // ── 网格列数 ──
+        layout.addView(TextView(this).apply {
+            text = "网格列数"
+            textSize = 16f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(0xFFE6E6E6.toInt())
+        })
+        val gcGroup = RadioGroup(this)
+        gcValues.forEachIndexed { i, v ->
+            gcGroup.addView(RadioButton(this).apply {
+                text = "${v}列"
+                id = 3000 + i
+                setTextColor(0xFFE6E6E6.toInt())
+            })
+        }
+        gcGroup.check(3000 + selectedGcIdx[0])
+        gcGroup.setOnCheckedChangeListener { _, id -> selectedGcIdx[0] = id - 3000 }
+        layout.addView(gcGroup)
+        layout.addView(Space(this), LinearLayout.LayoutParams(1, 20))
+
+        // ── 每组数量 ──
+        layout.addView(TextView(this).apply {
+            text = "每组数量"
+            textSize = 16f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(0xFFE6E6E6.toInt())
+        })
+        val gsGroup = RadioGroup(this)
+        gsValues.forEachIndexed { i, v ->
+            gsGroup.addView(RadioButton(this).apply {
+                text = "${v}张"
+                id = 4000 + i
+                setTextColor(0xFFE6E6E6.toInt())
+            })
+        }
+        gsGroup.check(4000 + selectedGsIdx[0])
+        gsGroup.setOnCheckedChangeListener { _, id -> selectedGsIdx[0] = id - 4000 }
+        layout.addView(gsGroup)
+        layout.addView(Space(this), LinearLayout.LayoutParams(1, 20))
+
+        // ── 自动下载 ──
+        layout.addView(androidx.appcompat.widget.SwitchCompat(this).apply {
+            text = "打开画廊时自动下载当前组"
+            textSize = 14f
+            setTextColor(0xFFCCCCCC.toInt())
+            isChecked = currentAd
+            setOnCheckedChangeListener { _, isChecked -> selectedAutoDl[0] = isChecked }
+        })
 
         AlertDialog.Builder(this)
             .setTitle("画廊设置")
@@ -1507,8 +1610,11 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit()
                     .putBoolean("bigOnly", selectedBigOnly[0])
                     .putInt("bigThreshold", thValues[selectedThreshold[0]])
+                    .putInt("gridColumns", gcValues[selectedGcIdx[0]])
+                    .putInt("groupSize", gsValues[selectedGsIdx[0]])
+                    .putBoolean("autoDownload", selectedAutoDl[0])
                     .apply()
-                Toast.makeText(this, "设置已保存，刷新页面后生效", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "设置已保存，下次打开画廊生效", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("取消", null).show()
     }
@@ -1519,7 +1625,7 @@ class MainActivity : AppCompatActivity() {
             .setMessage("VIA 风格极速浏览器 v5.3\n\n" +
                 "基于 WebView 的极简浏览器\n" +
                 "支持批量图片下载/看图模式\n\n" +
-                "图片保存位置:\nDownload/ImageDownloader/")
+                "图片保存位置:\nDownload/K40Browser/")
             .setPositiveButton("好的", null).show()
     }
 
@@ -1559,6 +1665,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         tabManager.clearAll()
         downloadBridge.onDestroy()
+        videoDlListener?.let { VideoDownloadManager.getInstance(this).removeListener(it) }
         super.onDestroy()
     }
 
@@ -1584,11 +1691,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val backResult = booleanArrayOf(false)
         webView.evaluateJavascript(
             "(function(){if(window.__viaTransitioning)return'busy';" +
             "var g=window.__viaGalleryOpen;if(g)window.__viaGallery.closePanel();" +
             "window.__viaGalleryOpen=false;return g?'yes':'no';})()",
             ValueCallback { value ->
+                backResult[0] = true
                 if (value == "\"busy\"") return@ValueCallback
                 if (value != "\"yes\"") {
                     if (webView.canGoBack()) {
@@ -1598,6 +1707,13 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             })
+        // 超时保护：如果 300ms 后 JS 未回调，使用默认行为
+        webView.postDelayed({
+            if (!backResult[0]) {
+                if (webView.canGoBack()) webView.goBack()
+                else onBackPressedDispatcher.onBackPressed()
+            }
+        }, 300)
     }
 
     override fun onResume() {
@@ -1641,13 +1757,21 @@ class MainActivity : AppCompatActivity() {
                 input.close()
                 if (bmp != null) {
                     val drawable = android.graphics.drawable.BitmapDrawable(resources, bmp)
+                    drawable.mutate()
                     drawable.gravity = android.view.Gravity.FILL
                     drawable.alpha = (opacity * 2.55).toInt().coerceIn(0, 255)
+                    // 回收旧背景 Bitmap 防止泄漏
+                    val oldBg = root.background
+                    if (oldBg is android.graphics.drawable.BitmapDrawable) {
+                        val oldBmp = oldBg.bitmap
+                        if (oldBmp != null && !oldBmp.isRecycled) oldBmp.recycle()
+                    }
                     root.background = drawable
 
                     if (readingMode && ::webView.isInitialized) {
                         injectReadingModeCss(webView)
-                        webView.setBackgroundColor(Color.TRANSPARENT)
+                        // 使用接近透明的颜色而非完全透明，避免禁用 WebView GPU 硬件渲染加速
+                        webView.setBackgroundColor(Color.argb(1, 0, 0, 0))
                     } else if (::webView.isInitialized) {
                         webView.setBackgroundColor(Color.WHITE)
                         webView.alpha = 1f
@@ -1682,15 +1806,16 @@ class MainActivity : AppCompatActivity() {
             "for(var i=0;i<al.length;i++){" +
             "var p=window.getComputedStyle(al[i]).position;" +
             "if(p==='fixed'||p==='sticky')al[i].setAttribute('data-via-bg','1');}" +
+            "var posTags={DIV:1,HEADER:1,FOOTER:1,NAV:1,ASIDE:1,SECTION:1,FORM:1,BODY:1};" +
             "new MutationObserver(function(ms){ms.forEach(function(m){" +
             "m.addedNodes.forEach(function(n){if(n.nodeType!==1)return;" +
-            "var es=n.querySelectorAll?n.querySelectorAll('*'):[];" +
+            "var tag=n.tagName||'';" +
+            "if(posTags[tag]){var p2=n.style?window.getComputedStyle(n).position:'';" +
+            "if(p2==='fixed'||p2==='sticky')n.setAttribute('data-via-bg','1');}" +
+            "var es=n.querySelectorAll?n.querySelectorAll('div,header,footer,nav,aside,section'):[];" +
             "for(var j=0;j<es.length;j++){" +
-            "var p2=window.getComputedStyle(es[j]).position;" +
-            "if(p2==='fixed'||p2==='sticky')es[j].setAttribute('data-via-bg','1');}" +
-            "if(n.nodeType===1){" +
-            "var p3=window.getComputedStyle(n).position;" +
-            "if(p3==='fixed'||p3==='sticky')n.setAttribute('data-via-bg','1');}" +
+            "var p3=window.getComputedStyle(es[j]).position;" +
+            "if(p3==='fixed'||p3==='sticky')es[j].setAttribute('data-via-bg','1');}" +
             "});});}).observe(document.body,{childList:true,subtree:true});})()", null)
     }
 

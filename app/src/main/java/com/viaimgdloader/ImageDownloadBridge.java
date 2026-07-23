@@ -4,6 +4,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -22,28 +23,30 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-import java.util.concurrent.Semaphore;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * JavaScript 桥接：原生图片下载，无弹窗
- * 支持防盗链（动态 Referer/Cookie）和线程池并发限制（最多 3 个同时下载）
+ * JavaScript 桥接：原生图片下载
+ * 支持防盗链（动态 Referer/Cookie）
  *
- * 修复：
- * - 替换 new Thread() 为 ExecutorService 线程池，防止线程爆炸 OOM
- * - 移除 Semaphore，由线程池管理并发
- * - 流式写入代替 ByteArrayOutputStream，防止大图 OOM
- * - 用 CountDownLatch 替代轮询 watcher 线程
- * - 添加 destroyed 标志，Activity 销毁后阻止回调
- * - 下载前快照 currentUrl，避免中途切换页面 Referer 错乱
+ * v5.6 变更：
+ * - 串行下载（单线程 ExecutorService 替代 Semaphore + new Thread），防 OOM
+ * - 移除 Watcher 轮询线程（Thread.sleep 替代）
+ * - 进度通过 onProgressChanged 回调实时推送
+ * - 保存路径改为 Download/K40Browser/
  */
 public class ImageDownloadBridge {
 
     private static final String TAG = "ImgDownloader";
-    private static final int MAX_CONCURRENT = 3;
 
-    // 与工作正常的 ImageDownloader.apk 完全一致：使用 Semaphore + new Thread()
-    private final Semaphore downloadSemaphore = new Semaphore(MAX_CONCURRENT);
+    // 单线程串行下载，每次只下载一张，防止大图 OOM
+    private final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "ImageDownloadSerial");
+        t.setDaemon(true);
+        return t;
+    });
 
     private final Context context;
     private final MainActivity mainActivity;
@@ -84,6 +87,7 @@ public class ImageDownloadBridge {
     /** 在 Activity 销毁时调用，停止所有下载并阻止回调 */
     public void onDestroy() {
         destroyed = true;
+        downloadExecutor.shutdownNow();
     }
 
     /** JS 调用：Toast 提示 */
@@ -95,20 +99,20 @@ public class ImageDownloadBridge {
         });
     }
 
-    /** JS 调用：显示看图模式（扫描结果由 JS 传入，原生弹出画廊） */
+    /** JS 调用：显示看图模式 */
     @JavascriptInterface
     public void showGallery(String json) {
         if (destroyed) return;
         mainActivity.onShowGallery(json);
     }
 
-    /** JS 调用：画廊已关闭（无操作，入口改为长按菜单） */
+    /** JS 调用：画廊已关闭 */
     @JavascriptInterface
     public void onGalleryClosed() {
-        // no-op: 已移除 FAB 按钮
+        // no-op
     }
 
-    /** JS 调用：打开原生看图模式（由 gallery.js openPanel 调用） */
+    /** JS 调用：打开原生看图模式 */
     @JavascriptInterface
     public void showNativeGallery(String json, String filter, int threshold) {
         if (destroyed) return;
@@ -118,10 +122,10 @@ public class ImageDownloadBridge {
     /** JS 调用：原生看图模式关闭 */
     @JavascriptInterface
     public void onNativeGalleryClosed() {
-        // no-op: 由 ImageModeActivity finish 时处理
+        // no-op
     }
 
-    /** JS 调用：长按图片（由 GestureDetector + elementFromPoint 触发） */
+    /** JS 调用：长按图片 */
     @JavascriptInterface
     public void onLongPressImage(String url) {
         if (destroyed) return;
@@ -142,7 +146,29 @@ public class ImageDownloadBridge {
         callback.onToast("已复制 " + text.split("\n").length + " 个链接");
     }
 
-    /** JS 调用：批量下载（Semaphore + new Thread，与工作正常的 ImageDownloader.apk 完全一致） */
+    /** JS 调用：分享图片（JSON 数组 URL 列表 → Intent.ACTION_SEND_MULTIPLE） */
+    @JavascriptInterface
+    public void shareImage(String jsonUrls) {
+        if (destroyed) return;
+        try {
+            JSONArray arr = new JSONArray(jsonUrls);
+            if (arr.length() == 0) return;
+            Intent shareIntent = new Intent(Intent.ACTION_SEND);
+            shareIntent.setType("text/plain");
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < arr.length(); i++) {
+                if (i > 0) sb.append("\n");
+                sb.append(arr.optString(i, ""));
+            }
+            shareIntent.putExtra(Intent.EXTRA_TEXT, sb.toString());
+            shareIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(Intent.createChooser(shareIntent, "分享图片"));
+        } catch (Exception e) {
+            Log.e(TAG, "shareImage failed", e);
+        }
+    }
+
+    /** JS 调用：批量下载（串行逐张，防 OOM） */
     @JavascriptInterface
     public void startBatchDownload(String jsonStr) {
         if (destroyed) return;
@@ -157,47 +183,31 @@ public class ImageDownloadBridge {
             final AtomicInteger success = new AtomicInteger(0);
             final String snapshotUrl = currentUrl;
 
+            // 串行提交到单线程执行器
             for (int i = 0; i < arr.length(); i++) {
                 final int idx = i;
                 final JSONObject obj = arr.getJSONObject(i);
                 final String finalUrl = obj.getString("url");
                 final String finalName = obj.optString("name", "image_" + idx + ".png");
 
-                // 与工作正常的 APK 完全一致：new Thread + Semaphore
-                // 不含 URL 前缀过滤（工作正常的 APK 无此过滤）
-                new Thread(() -> {
+                downloadExecutor.submit(() -> {
+                    if (destroyed) return;
                     boolean ok = false;
                     try {
-                        downloadSemaphore.acquire();
-                        try {
-                            ok = downloadOneImage(finalUrl, finalName, snapshotUrl);
-                        } finally {
-                            downloadSemaphore.release();
-                        }
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
+                        ok = downloadOneImage(finalUrl, finalName, snapshotUrl);
                     } catch (Exception e) {
                         Log.e(TAG, "下载失败", e);
                     }
-                    try {
-                        if (ok) success.incrementAndGet();
-                        int d = done.incrementAndGet();
-                        if (!destroyed) {
-                            mainActivity.runOnUiThread(() -> callback.onProgressChanged(d, total));
-                        }
-                    } catch (Exception e) {
-                        Log.e(TAG, "进度更新失败", e);
+                    if (ok) success.incrementAndGet();
+                    int d = done.incrementAndGet();
+                    if (!destroyed) {
+                        mainActivity.runOnUiThread(() -> callback.onProgressChanged(d, finalTotal));
                     }
-                }).start();
+                });
             }
 
-            // Watcher 线程：每 200ms 轮询进度（与工作 APK 一致）
-            new Thread(() -> {
-                int completed;
-                do {
-                    try { Thread.sleep(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
-                    completed = done.get();
-                } while (completed < total);
+            // 串行提交一个汇总任务在所有下载之后执行
+            downloadExecutor.submit(() -> {
                 if (!destroyed) {
                     final int s = success.get();
                     mainActivity.runOnUiThread(() -> {
@@ -205,11 +215,11 @@ public class ImageDownloadBridge {
                             String err = lastError.isEmpty() ? "" : " [" + lastError + "]";
                             callback.onToast("❌ 下载失败" + err);
                         } else {
-                            callback.onToast("✅ " + s + "/" + total + " 张成功");
+                            callback.onToast("✅ " + s + "/" + finalTotal + " 张成功");
                         }
                     });
                 }
-            }, "DownloadWatcher").start();
+            });
 
         } catch (Exception e) {
             Log.e(TAG, "批量下载失败", e);
@@ -240,14 +250,11 @@ public class ImageDownloadBridge {
         }
     }
 
-    /** 下载单张图片：读取全部字节 → 保存（与工作正常的 ImageDownloader.apk 一致）
-     *  支持 data: 协议（base64 内嵌图片直接解码保存） */
+    /** 下载单张图片：原始字节流式读取 → 保存 */
     private boolean downloadOneImage(String urlStr, String fileName, String referer) {
-        // 处理 data: 协议（base64 内嵌图片，直接解码无需网络请求）
         if (urlStr.startsWith("data:")) {
             return downloadDataImage(urlStr, fileName);
         }
-        // 跳过其他非 HTTP 协议
         if (!urlStr.startsWith("http://") && !urlStr.startsWith("https://")) {
             lastError = "跳过:" + urlStr.substring(0, Math.min(10, urlStr.length())) + "...";
             return false;
@@ -280,19 +287,29 @@ public class ImageDownloadBridge {
                 return false;
             }
 
-            // 读取全部字节（与工作正常的 APK 一致）
             in = conn.getInputStream();
             if (in == null) { lastError = "NoInputStream"; return false; }
             java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[4096];
             int n;
-            while ((n = in.read(buf)) != -1) baos.write(buf, 0, n);
+            while ((n = in.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+                // 20MB 上限，防止大文件 OOM
+                if (baos.size() > 20 * 1024 * 1024) {
+                    lastError = "文件超过20MB上限";
+                    Log.w(TAG, "文件超过20MB上限");
+                    baos.close(); in.close(); return false;
+                }
+            }
             byte[] imageData = baos.toByteArray();
             baos.close();
+            baos = null; // 允许 GC 回收内部缓冲区
             Log.i(TAG, "下载完成: " + imageData.length + " bytes, 文件名: " + fileName);
 
             String detectedMime = detectMimeType(fileName);
-            return saveImageBytes(imageData, fileName, detectedMime);
+            boolean saved = saveImageBytes(imageData, fileName, detectedMime);
+            imageData = null; // 允许 GC 回收
+            return saved;
 
         } catch (Exception e) {
             lastError = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
@@ -304,17 +321,14 @@ public class ImageDownloadBridge {
         }
     }
 
-    /** 处理 data: 协议图片（base64 解码后直接保存，无需网络请求） */
+    /** 处理 data: 协议图片（base64 解码后直接保存） */
     private boolean downloadDataImage(String urlStr, String fileName) {
         try {
-            // data:image/png;base64,iVBOR... 格式
-            // 格式: data:[<mediatype>][;base64],<data>
             int comma = urlStr.indexOf(',');
             if (comma < 0) { lastError = "data格式错误"; return false; }
             String header = urlStr.substring(0, comma);
             String base64Data = urlStr.substring(comma + 1);
 
-            // 提取 MIME 类型
             String mimeType = "image/png";
             if (header.contains("image/")) {
                 int start = header.indexOf("image/");
@@ -323,13 +337,11 @@ public class ImageDownloadBridge {
                 mimeType = header.substring(start, end);
             }
 
-            // 检查是否是 base64 编码
             boolean isBase64 = header.contains(";base64");
             byte[] imageData;
             if (isBase64) {
                 imageData = android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT);
             } else {
-                // 非 base64 编码无法处理
                 lastError = "data非base64";
                 return false;
             }
@@ -340,7 +352,6 @@ public class ImageDownloadBridge {
             }
 
             Log.i(TAG, "data: 解码成功 " + imageData.length + " bytes, " + mimeType + " → " + fileName);
-            // 直接用正确的 MIME 类型保存（覆盖 detectMimeType 的检测）
             return saveImageBytes(imageData, fileName, mimeType);
         } catch (Exception e) {
             lastError = "data解码:" + e.getMessage();
@@ -349,17 +360,17 @@ public class ImageDownloadBridge {
         }
     }
 
-    /** 保存图片字节数组（完全复刻工作正常的 ImageDownloader.apk） */
+    /** 保存图片字节数组 — 路径 Download/K40Browser/ */
     private boolean saveImageBytes(byte[] data, String fileName, String mimeType) {
 
-        // ── 策略1: MediaStore.Downloads → Download/ImageDownloader ──
+        // ── 策略1: MediaStore.Downloads → Download/K40Browser ──
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 ContentValues cv = new ContentValues();
                 cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
                 cv.put(MediaStore.Downloads.MIME_TYPE, mimeType);
                 cv.put(MediaStore.Downloads.IS_PENDING, 1);
-                cv.put(MediaStore.Downloads.RELATIVE_PATH, "Download/ImageDownloader");
+                cv.put(MediaStore.Downloads.RELATIVE_PATH, "Download/K40Browser");
                 Uri uri = context.getContentResolver().insert(
                     MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
                 if (uri != null) {
@@ -380,10 +391,10 @@ public class ImageDownloadBridge {
             }
         }
 
-        // ── 策略2: Direct file → Download/ImageDownloader ──
+        // ── 策略2: Direct file → Download/K40Browser ──
         try {
             File dir = new File(Environment.getExternalStoragePublicDirectory(
-                    Environment.DIRECTORY_DOWNLOADS), "ImageDownloader");
+                    Environment.DIRECTORY_DOWNLOADS), "K40Browser");
             if (!dir.exists()) dir.mkdirs();
             File file = new File(dir, fileName);
             FileOutputStream fos = new FileOutputStream(file);
@@ -400,7 +411,7 @@ public class ImageDownloadBridge {
 
         // ── 策略3: 内部存储（绝保底） ──
         try {
-            File dir = new File(context.getFilesDir(), "ImageDownloader");
+            File dir = new File(context.getFilesDir(), "K40Browser");
             if (!dir.exists()) dir.mkdirs();
             File file = new File(dir, fileName);
             FileOutputStream fos = new FileOutputStream(file);
@@ -419,19 +430,18 @@ public class ImageDownloadBridge {
     /** 获取图片保存路径描述 */
     public String getSaveLocationDescription() {
         try {
-            // 内部存储路径（主要保存位置）
-            File d = new File(context.getFilesDir(), "ImageDownloader");
+            File d = new File(context.getFilesDir(), "K40Browser");
             if (d.exists()) return d.getAbsolutePath() + "(内部存储，文件管理器可访问)";
-            d = new File(context.getCacheDir(), "ImageDownloader");
+            d = new File(context.getCacheDir(), "K40Browser");
             if (d.exists()) return d.getAbsolutePath() + "(缓存)";
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                return "内部存储/ImageDownloader";
+                return "内部存储/K40Browser";
             }
             d = new File(Environment.getExternalStoragePublicDirectory(
-                    Environment.DIRECTORY_DOWNLOADS), "ImageDownloader");
+                    Environment.DIRECTORY_DOWNLOADS), "K40Browser");
             if (d.exists()) return d.getAbsolutePath();
         } catch (Exception ignored) {}
-        return "内部存储/ImageDownloader";
+        return "内部存储/K40Browser";
     }
 
     /** 从 URL 提取 Origin */

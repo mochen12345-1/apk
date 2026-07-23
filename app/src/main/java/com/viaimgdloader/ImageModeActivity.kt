@@ -360,7 +360,7 @@ class ImageModeActivity : AppCompatActivity() {
         btnDownload.isEnabled = false
         btnDownload.text = "下载中 0/$downloadTotal"
 
-        lifecycleScope.launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             if (skipCount > 0) {
                 withContext(Dispatchers.Main) {
                     Toast.makeText(this@ImageModeActivity, "跳过已下载 $skipCount 张", Toast.LENGTH_SHORT).show()
@@ -451,7 +451,28 @@ class ImageModeActivity : AppCompatActivity() {
                 android.util.Log.w("ImageMode", "downloadBytes HTTP ${conn.responseCode} for $urlStr")
                 return null
             }
-            conn.inputStream.use { it.readBytes() }
+            val contentLen = conn.contentLength
+            if (contentLen > 20 * 1024 * 1024) {
+                android.util.Log.w("ImageMode", "downloadBytes too large: ${contentLen / 1024 / 1024}MB for $urlStr")
+                return null
+            }
+            val data = conn.inputStream.use {
+                val buf = java.io.ByteArrayOutputStream()
+                val tmp = ByteArray(8192)
+                var total = 0
+                var n: Int
+                while (it.read(tmp).also { n = it } != -1) {
+                    if (total > 20 * 1024 * 1024) {
+                        android.util.Log.w("ImageMode", "downloadBytes exceeded 20MB limit")
+                        return@use null
+                    }
+                    buf.write(tmp, 0, n)
+                    total += n
+                }
+                buf.toByteArray()
+            }
+            if (data == null) return null
+            data
         } catch (e: Exception) {
             android.util.Log.e("ImageMode", "downloadBytes error: ${e.message}", e)
             null

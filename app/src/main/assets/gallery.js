@@ -10,8 +10,11 @@
     const CFG = {
         bigThreshold: 400,
         gridColumns: 3,
+        groupSize: 9,
         scanInterval: 3000,         // 定时扫描间隔(ms)，应对动态加载
         mutationDebounce: 500,      // DOM变化后延迟扫描(ms)
+        minDimension: 24,           // 图片最小尺寸(px)，低于此值的元素视为图标/装饰图
+        autoDownload: false,
     };
 
     /* ========== 状态 ========== */
@@ -25,7 +28,9 @@
     let observer = null;
     let currentGroup = 0;       // 3×3 当前第几组
     let downloadedIds = new Set(); // 已下载的图片ID
-    const GROUP_SIZE = 9;       // 3×3 每组数量
+    let currentSort = 'default'; // 排序：default | size-asc | size-desc | url-asc | url-desc
+    let searchQuery = '';       // 搜索关键词
+    var GROUP_SIZE = 9;       // 每组数量（可在 openPanel 中由配置覆盖）
     let pageUrl = location.href;
 
 
@@ -107,6 +112,39 @@
             });
         }
 
+        // 方式4: 扫描 <video poster> 视频缩略图
+        $$('video').forEach(function(video) {
+            var poster = video.poster;
+            if (!poster || seen.has(poster) || poster.indexOf('data:') === 0) return;
+            if (!poster.startsWith('http')) {
+                try { poster = new URL(poster, location.href).href; } catch(e) { return; }
+            }
+            seen.add(poster);
+            found = true;
+            newImgs.push(makeImage(poster, video.videoWidth || 0, video.videoHeight || 0, '视频'));
+        });
+        // 方式5: 扫描 <a href="*.mp4"> 等视频链接
+        $$('a').forEach(function(a) {
+            var href = a.href || (a.dataset && (a.dataset.href || a.dataset.url)) || '';
+            if (!href || !href.startsWith('http')) return;
+            var clean = href.split('?')[0].split('#')[0].toLowerCase();
+            var isVideo = clean.indexOf('.mp4') > 0 || clean.indexOf('.webm') > 0 ||
+                clean.indexOf('.m3u8') > 0 || clean.indexOf('.flv') > 0 ||
+                clean.indexOf('.avi') > 0 || clean.indexOf('.mov') > 0;
+            if (!isVideo) return;
+            var thumb = a.querySelector('img');
+            var thumbSrc = thumb ? (thumb.src || thumb.dataset.src || '') : '';
+            if (thumbSrc && !seen.has(thumbSrc) && thumbSrc.startsWith('http')) {
+                seen.add(thumbSrc);
+                found = true;
+                newImgs.push(makeImage(thumbSrc, 0, 0, '视频'));
+            } else if (!seen.has(href)) {
+                seen.add(href);
+                found = true;
+                newImgs.push(makeImage(href, 0, 0, '视频'));
+            }
+        });
+
         if (found && newImgs.length > 0) {
             allImages.push(...newImgs);
             if (allImages.length > 300) allImages = allImages.slice(-300);
@@ -141,12 +179,10 @@
         if (!src.startsWith('http')) {
             try { src = new URL(src, location.href).href; } catch(e) { return ''; }
         }
-        // 过滤掉过小的图标
-        if (src.includes('icon') || src.includes('logo') || src.includes('avatar')) {
-            const w = img.naturalWidth || img.width || 0;
-            const h = img.naturalHeight || img.height || 0;
-            if ((w > 0 && w < 30) || (h > 0 && h < 30)) return '';
-        }
+        // 通用尺寸过滤：剔除过小的图标/装饰图（不依赖 URL 关键词）
+        const w = img.naturalWidth || img.width || (img.getBoundingClientRect ? Math.round(img.getBoundingClientRect().width) : 0);
+        const h = img.naturalHeight || img.height || (img.getBoundingClientRect ? Math.round(img.getBoundingClientRect().height) : 0);
+        if ((w > 0 || h > 0) && w < CFG.minDimension && h < CFG.minDimension) return '';
         return src;
     }
 
@@ -273,6 +309,8 @@
     function setupMutationObserver() {
         if (observer) observer.disconnect();
         observer = new MutationObserver(function(mutations) {
+            // 面板关闭时不处理 DOM 变化
+            if (!panelOpen) return;
             let hasImageChanges = false;
             for (const m of mutations) {
                 if (m.type === 'childList' && m.addedNodes.length > 0) {
@@ -321,6 +359,8 @@
     function startPeriodicScan() {
         if (scanTimer) clearInterval(scanTimer);
         scanTimer = setInterval(() => {
+            // 面板关闭时不扫描，避免无用 DOM 遍历
+            if (!panelOpen) return;
             // 如果页面 URL 变了，重新初始化
             if (location.href !== pageUrl) {
                 pageUrl = location.href;
@@ -347,9 +387,18 @@
         // 每次打开画廊重新读取配置，确保用户设置立即生效
         if (window.__viaConfig) {
             if (window.__viaConfig.bigThreshold) CFG.bigThreshold = window.__viaConfig.bigThreshold;
+            if (window.__viaConfig.gridColumns) CFG.gridColumns = window.__viaConfig.gridColumns;
+            if (window.__viaConfig.groupSize) { CFG.groupSize = window.__viaConfig.groupSize; GROUP_SIZE = CFG.groupSize; }
+            if (window.__viaConfig.autoDownload) CFG.autoDownload = window.__viaConfig.autoDownload;
             currentFilter = window.__viaConfig.bigOnly ? 'big' : 'all';
         } else {
             currentFilter = 'all';
+        }
+        // 用新阈值重算所有图片的 isBig，解决扫描时和打开面板时阈值不一致的问题
+        var newThreshold = CFG.bigThreshold;
+        for (var i = 0; i < allImages.length; i++) {
+            var img = allImages[i];
+            img.isBig = (img.width > 0 && img.height > 0 && img.width > newThreshold && img.height > newThreshold);
         }
         panelOpen = true;
         window.__viaGalleryOpen = true;
@@ -370,6 +419,16 @@
                     <button class="via-filter-btn" data-filter="big">大图 <span class="via-badge" id="badge-big">0</span></button>
                     <button class="via-filter-btn" data-filter="small">小图 <span class="via-badge" id="badge-small">0</span></button>
                 </div>
+                <div class="via-toolbar-row">
+                    <input type="text" class="via-search-input" id="via-search" placeholder="搜索URL/文件名...">
+                    <select class="via-sort-select" id="via-sort">
+                        <option value="default">默认</option>
+                        <option value="size-desc">尺寸 ↓</option>
+                        <option value="size-asc">尺寸 ↑</option>
+                        <option value="url-asc">URL A-Z</option>
+                        <option value="url-desc">URL Z-A</option>
+                    </select>
+                </div>
             </div>
             <div class="via-grid-wrapper">
                 <div class="via-grid" id="via-grid"></div>
@@ -378,6 +437,10 @@
                     <div style="margin:8px 0;">没有找到图片</div>
                     <button class="via-btn via-btn-primary via-btn-sm" data-action="rescan">重新扫描</button>
                 </div>
+            </div>
+            <div class="via-progress" id="via-progress" style="display:none;">
+                <div class="via-progress-bar"><div class="via-progress-fill" id="via-progress-fill"></div></div>
+                <span class="via-progress-text" id="via-progress-text">0/0</span>
             </div>
             <div class="via-footer">
                 <button class="via-btn via-btn-nav" id="via-btn-prev" data-action="prev-group">◀ 上一组</button>
@@ -403,25 +466,18 @@
         renderGrid();
         updateStats();
 
-        // 空状态提示
-        if (allImages.length === 0) {
-            toast('等待页面加载图片...', 1500);
-            // 5秒后自动扫描一次
-            setTimeout(() => {
-                scanImages();
-                renderGrid();
-                updateStats();
-                if (allImages.length > 0) toast(`找到 ${allImages.length} 张图片`, 1500);
-            }, 5000);
-            // 10秒后再次扫描
-            setTimeout(() => {
-                scanImages();
-                renderGrid();
-                updateStats();
-            }, 10000);
-        }
+        // 打开面板时恢复 MutationObserver
+        setupMutationObserver();
+
+        // 空状态提示：由 MutationObserver + 定时轮询自动处理，无需硬延时扫描
         if (allImages.length > 0) {
-            waitForImagesLoaded(function() { hideToast(); });
+            waitForImagesLoaded(function() {
+                hideToast();
+                // 自动下载（如果设置开启）
+                if (CFG.autoDownload) {
+                    downloadGroup();
+                }
+            });
         } else {
             hideToast();
         }
@@ -432,14 +488,29 @@
         window.__viaTransitioning = true;
         if (panel) { panel.remove(); panel = null; }
         panelOpen = false;
+        // 面板关闭时断开 MutationObserver，减少无用 DOM 回调
+        if (observer) { observer.disconnect(); observer = null; }
+        // 关闭全屏（如果打开）
+        if (fsViewer) { fsViewer.remove(); fsViewer = null; fsImages = []; }
         setTimeout(function() { hideToast(); window.__viaTransitioning = false; }, 200);
     }
 
     /* ========== 渲染网格 ========== */
     function getFiltered() {
-        if (currentFilter === 'big') return allImages.filter(i => i.isBig);
-        if (currentFilter === 'small') return allImages.filter(i => !i.isBig);
-        return allImages;
+        var list = allImages;
+        if (currentFilter === 'big') list = list.filter(i => i.isBig);
+        if (currentFilter === 'small') list = list.filter(i => !i.isBig);
+        // 搜索过滤
+        if (searchQuery) {
+            var q = searchQuery.toLowerCase();
+            list = list.filter(i => i.src.toLowerCase().indexOf(q) >= 0 || i.alt.toLowerCase().indexOf(q) >= 0);
+        }
+        // 排序
+        if (currentSort === 'size-asc') list = list.slice().sort(function(a,b) { return (a.width*a.height) - (b.width*b.height); });
+        else if (currentSort === 'size-desc') list = list.slice().sort(function(a,b) { return (b.width*b.height) - (a.width*a.height); });
+        else if (currentSort === 'url-asc') list = list.slice().sort(function(a,b) { return a.src < b.src ? -1 : a.src > b.src ? 1 : 0; });
+        else if (currentSort === 'url-desc') list = list.slice().sort(function(a,b) { return b.src < a.src ? -1 : b.src > a.src ? 1 : 0; });
+        return list;
     }
 
     function renderGrid() {
@@ -485,7 +556,7 @@
             html += '    <span class="via-cb-mark"></span>';
             html += '  </label>';
             html += '  <div class="via-thumb">';
-            html += '    <img src="' + escHtml(img.src) + '" class="via-thumb-img">';
+            html += '    <img data-src="' + escHtml(img.src) + '" src="data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'24\' height=\'24\'%3E%3Crect fill=\'%23222\' width=\'24\' height=\'24\'/%3E%3C/svg%3E" class="via-thumb-img via-lazy" onerror="this.onerror=null;this.parentElement.classList.add(\'via-thumb-err\');this.style.display=\'none\'">';
             html += '    <div class="via-thumb-ov">';
             if (downloaded) {
                 html += '      <span class="via-dl-badge">✅</span>';
@@ -500,7 +571,7 @@
 
         // 事件委托：整个网格一个监听器
         if (!grid._viaEventsSet) {
-            // 点击网格项（复选框区域外）切换选中
+            // 点击网格项 = 切换选中/取消选中（复选框由 change 事件处理）
             grid.addEventListener('click', function(e) {
                 var item = e.target.closest('.via-grid-item');
                 if (!item) return;
@@ -526,6 +597,37 @@
         }
         updateSelectionUI();
         updateNavButtons(totalGroups);
+        // 触发懒加载（IntersectionObserver）
+        initLazyThumbs();
+        // 计算九宫格高度，让 3×3 填满屏幕无需滚动
+        resizeGridToFit();
+    }
+
+    /* ========== 懒加载 ========== */
+    var lazyObserver = null;
+    function initLazyThumbs() {
+        // 清理旧 observer
+        if (lazyObserver) { lazyObserver.disconnect(); lazyObserver = null; }
+        if (typeof IntersectionObserver === 'undefined') {
+            // 不支持 IntersectionObserver 的浏览器：立即全部加载
+            $$('.via-lazy', grid).forEach(function(img) {
+                if (img.dataset.src) { img.src = img.dataset.src; img.classList.remove('via-lazy'); }
+            });
+            return;
+        }
+        lazyObserver = new IntersectionObserver(function(entries) {
+            entries.forEach(function(entry) {
+                if (entry.isIntersecting) {
+                    var img = entry.target;
+                    if (img.dataset.src) {
+                        img.src = img.dataset.src;
+                        img.classList.remove('via-lazy');
+                    }
+                    lazyObserver.unobserve(img);
+                }
+            });
+        }, { rootMargin: '200px' });
+        $$('.via-lazy', grid).forEach(function(img) { lazyObserver.observe(img); });
     }
 
     /** 等待当前网格中所有图片加载完成 */
@@ -568,6 +670,32 @@
         var dim = item.querySelector('.via-thumb-dim');
         if (dim) dim.textContent = nw + '×' + nh;
         updateStats();
+    }
+
+    /* 让 3×3 九宫格填满屏幕高度，无需滚动 */
+    function resizeGridToFit() {
+        var wrapper = document.querySelector('.via-grid-wrapper');
+        var gridEl = document.getElementById('via-grid');
+        if (!wrapper || !gridEl || !panel) return;
+        // 计算可用高度 = 面板高度 - header - toolbar - footer - progress - padding
+        var header = panel.querySelector('.via-header');
+        var toolbar = document.getElementById('via-toolbar');
+        var footer = panel.querySelector('.via-footer');
+        var progress = document.getElementById('via-progress');
+        var used = 0;
+        if (header) used += header.offsetHeight;
+        if (toolbar && toolbar.style.display !== 'none') used += toolbar.offsetHeight;
+        if (footer) used += footer.offsetHeight;
+        if (progress && progress.style.display !== 'none') used += progress.offsetHeight;
+        used += 8; // padding
+        var availH = panel.offsetHeight - used;
+        if (availH > 0) {
+            var rows = Math.ceil(CFG.gridColumns > 0 ? 9 / CFG.gridColumns : 3);
+            var rowH = Math.floor((availH - (rows - 1) * 6) / rows); // gap=6px
+            gridEl.style.gridTemplateRows = 'repeat(' + rows + ', ' + rowH + 'px)';
+        }
+        // 移除滚动条
+        wrapper.style.overflow = 'hidden';
     }
 
     function updateStats() {
@@ -653,21 +781,160 @@
         downloading = false;
         // 更新UI显示已下载标记
         renderGrid();
-        // 自动跳到下一组（除非是最后一组）
+        // 自动跳到下一组（由 waitForImagesLoaded 真实回调驱动，无硬延时）
         var list2 = getFiltered();
         if (currentGroup < Math.ceil(list2.length / GROUP_SIZE) - 1) {
             window.__viaTransitioning = true;
-            toast('正在切换下一组，请稍等', 5000);
-            var toastStart = Date.now();
-            setTimeout(function() {
-                nextGroup();
-                waitForImagesLoaded(function() {
-                    // 保证Toast至少显示300ms，防止缓存图片瞬间加载完成导致闪烁
-                    var elapsed = Date.now() - toastStart;
-                    var delay = Math.max(0, 300 - elapsed);
-                    setTimeout(function() { hideToast(); window.__viaTransitioning = false; }, delay);
-                });
-            }, 600);
+            nextGroup();
+            waitForImagesLoaded(function() {
+                window.__viaTransitioning = false;
+            });
+        }
+    }
+
+    /* ========== 下载进度 ========== */
+    function updateProgress(current, total) {
+        var bar = document.getElementById('via-progress');
+        var fill = document.getElementById('via-progress-fill');
+        var text = document.getElementById('via-progress-text');
+        if (!bar || !fill || !text) return;
+        if (total <= 0) { bar.style.display = 'none'; return; }
+        bar.style.display = 'flex';
+        var pct = Math.min(100, Math.round((current / total) * 100));
+        fill.style.width = pct + '%';
+        text.textContent = current + '/' + total;
+        if (current >= total) {
+            setTimeout(function() { bar.style.display = 'none'; }, 2000);
+        }
+    }
+
+    /* ========== 全屏预览 ========== */
+    var fsViewer = null;
+    var fsImages = [];
+    var fsIndex = 0;
+    var fsZoomLevel = 1;
+
+    function openFullscreen(imgId) {
+        var list = getFiltered();
+        var idx = -1;
+        for (var i = 0; i < list.length; i++) { if (list[i].id === imgId) { idx = i; break; } }
+        if (idx < 0) return;
+        fsImages = list;
+        fsIndex = idx;
+        fsZoomLevel = 1;
+
+        if (fsViewer) { fsViewer.remove(); fsViewer = null; }
+        fsViewer = document.createElement('div');
+        fsViewer.className = 'via-fs-viewer';
+        fsViewer.innerHTML =
+            '<div class="via-fs-bg" id="via-fs-bg"></div>' +
+            '<img class="via-fs-img" id="via-fs-img" src="' + escHtml(list[idx].src) + '" alt="">' +
+            '<div class="via-fs-counter" id="via-fs-counter">' + (idx + 1) + ' / ' + list.length + '</div>' +
+            '<div class="via-fs-toolbar">' +
+            '<button class="via-fs-btn" data-action="fs-save">💾 保存</button>' +
+            '<button class="via-fs-btn" data-action="fs-share">📤 分享</button>' +
+            '<button class="via-fs-btn via-fs-btn-close" data-action="fs-close">✕</button></div>';
+        document.body.appendChild(fsViewer);
+        preloadAdjacent();
+
+        document.getElementById('via-fs-bg').addEventListener('click', closeFullscreen);
+        fsViewer.addEventListener('click', function(e) {
+            var btn = e.target.closest('[data-action]');
+            if (!btn) return;
+            switch (btn.dataset.action) {
+                case 'fs-close': closeFullscreen(); break;
+                case 'fs-save': saveCurrentFsImage(); break;
+                case 'fs-share': shareCurrentFsImage(); break;
+            }
+        });
+
+        // 触摸滑动
+        var fsTouchStartX = 0, fsTouchStartY = 0, fsTouchTime = 0;
+        var fsImg = document.getElementById('via-fs-img');
+        fsImg.addEventListener('touchstart', function(e) {
+            fsTouchStartX = e.touches[0].clientX;
+            fsTouchStartY = e.touches[0].clientY;
+            fsTouchTime = Date.now();
+            fsZoomLevel = 1;
+            fsImg.style.transform = '';
+        }, {passive: true});
+        fsImg.addEventListener('touchend', function(e) {
+            var dx = e.changedTouches[0].clientX - fsTouchStartX;
+            var dy = e.changedTouches[0].clientY - fsTouchStartY;
+            var dt = Date.now() - fsTouchTime;
+            if (Math.abs(dx) > 80 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+                if (dx < 0 && fsIndex < fsImages.length - 1) navigateFS(1);
+                else if (dx > 0 && fsIndex > 0) navigateFS(-1);
+            }
+        }, {passive: true});
+
+        // 双指缩放
+        var fsLastDist = 0;
+        fsImg.addEventListener('touchstart', function(e) {
+            if (e.touches.length === 2) {
+                fsLastDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+            }
+        }, {passive: true});
+        fsImg.addEventListener('touchmove', function(e) {
+            if (e.touches.length === 2) {
+                e.preventDefault();
+                var dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+                var scale = dist / fsLastDist;
+                fsZoomLevel = Math.max(1, Math.min(5, fsZoomLevel * scale));
+                fsImg.style.transform = 'scale(' + fsZoomLevel + ')';
+                fsLastDist = dist;
+            }
+        }, {passive: false});
+    }
+
+    function closeFullscreen() {
+        if (fsViewer) { fsViewer.remove(); fsViewer = null; }
+        fsImages = [];
+    }
+
+    function navigateFS(dir) {
+        fsIndex += dir;
+        if (fsIndex < 0) fsIndex = 0;
+        if (fsIndex >= fsImages.length) fsIndex = fsImages.length - 1;
+        var img = document.getElementById('via-fs-img');
+        var counter = document.getElementById('via-fs-counter');
+        if (img) img.src = fsImages[fsIndex].src;
+        if (counter) counter.textContent = (fsIndex + 1) + ' / ' + fsImages.length;
+        fsZoomLevel = 1;
+        if (img) img.style.transform = '';
+        preloadAdjacent();
+    }
+
+    function preloadAdjacent() {
+        // 清理旧预加载对象
+        if (window.__viaPreloadImages) {
+            window.__viaPreloadImages.forEach(function(img) { img.src = ''; });
+        }
+        window.__viaPreloadImages = [];
+        // 预加载前后各一张
+        var tmp;
+        if (fsIndex < fsImages.length - 1) {
+            tmp = new Image();
+            tmp.src = fsImages[fsIndex + 1].src;
+            window.__viaPreloadImages.push(tmp);
+        }
+        if (fsIndex > 0) {
+            tmp = new Image();
+            tmp.src = fsImages[fsIndex - 1].src;
+            window.__viaPreloadImages.push(tmp);
+        }
+    }
+
+    function saveCurrentFsImage() {
+        if (fsImages[fsIndex]) {
+            Android.onLongPressImage(fsImages[fsIndex].src);
+        }
+    }
+
+    function shareCurrentFsImage() {
+        if (fsImages[fsIndex]) {
+            var shareArr = [fsImages[fsIndex].src];
+            try { Android.shareImage(JSON.stringify(shareArr)); } catch(e) { toast('分享功能暂不可用'); }
         }
     }
 
@@ -680,16 +947,45 @@
                 case 'close': closePanel(); break;
                 case 'rescan':
                     toast('扫描中...');
-                    setTimeout(function() {
-                        scanImages(); renderGrid(); updateStats();
-                        toast('共 ' + allImages.length + ' 张图片');
-                    }, 300);
+                    scanImages(); renderGrid(); updateStats();
+                    hideToast();
+                    if (allImages.length > 0) toast('共 ' + allImages.length + ' 张图片');
                     break;
                 case 'download': downloadGroup(); break;
                 case 'prev-group': prevGroup(); break;
                 case 'next-group': nextGroup(); break;
             }
         });
+        // 空白区域取消选中
+        var gridWrapper = panel.querySelector('.via-grid-wrapper');
+        if (gridWrapper) {
+            gridWrapper.addEventListener('click', function(e) {
+                if (e.target === gridWrapper || e.target.classList.contains('via-grid')) {
+                    selectedIds.clear();
+                    renderGrid();
+                }
+            });
+        }
+        // 左边缘侧滑返回网页（5.5）
+        var edgeStartX = -1, edgeStartY = -1;
+        panel.addEventListener('touchstart', function(e) {
+            if (e.touches[0].clientX < 30) {
+                edgeStartX = e.touches[0].clientX;
+                edgeStartY = e.touches[0].clientY;
+            }
+        }, {passive: true});
+        panel.addEventListener('touchmove', function(e) {
+            if (edgeStartX >= 0) {
+                var dx = e.touches[0].clientX - edgeStartX;
+                var dy = e.touches[0].clientY - edgeStartY;
+                if (dx > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+                    edgeStartX = -1;
+                    closePanel();
+                }
+            }
+        }, {passive: true});
+        panel.addEventListener('touchend', function() { edgeStartX = -1; }, {passive: true});
+
         // 过滤切换
         panel.addEventListener('click', function(e) {
             var fb = e.target.closest('.via-filter-btn');
@@ -699,6 +995,30 @@
                 setFilter(fb.dataset.filter);
             }
         });
+        // 排序切换
+        var sortSelect = document.getElementById('via-sort');
+        if (sortSelect) {
+            sortSelect.addEventListener('change', function() {
+                currentSort = this.value;
+                currentGroup = 0;
+                window.__viaAutoGroup = -1;
+                renderGrid();
+            });
+        }
+        // 搜索输入（防抖 300ms）
+        var searchInput = document.getElementById('via-search');
+        if (searchInput) {
+            var searchTimer = null;
+            searchInput.addEventListener('input', function() {
+                clearTimeout(searchTimer);
+                searchTimer = setTimeout(function() {
+                    searchQuery = searchInput.value.trim();
+                    currentGroup = 0;
+                    window.__viaAutoGroup = -1;
+                    renderGrid();
+                }, 300);
+            });
+        }
     }
 
     /* ========== 浮动按钮 ========== */
@@ -774,15 +1094,20 @@
             .via-btn-secondary { flex:1; background:rgba(255,255,255,0.08); color:#aaa; padding:12px; font-size:14px; }
             .via-btn-primary { background:#7C8DFF; color:#fff; padding:8px 16px; font-size:13px; }
 
-            .via-toolbar { padding:6px 10px; flex-shrink:0; background:rgba(255,255,255,0.02); }
+            .via-toolbar { padding:6px 10px 8px; flex-shrink:0; background:rgba(255,255,255,0.02); }
             .via-filter-group { display:flex; gap:6px; }
             .via-filter-btn { flex:1; padding:7px 4px; border:1px solid rgba(255,255,255,0.08); border-radius:6px;
                 background:transparent; color:#999; font-size:12px; cursor:pointer; transition:background .1s; text-align:center; }
             .via-filter-btn.active { background:rgba(124,141,255,0.25); color:#7C8DFF; border-color:#7C8DFF; }
             .via-badge { display:inline-block; margin-left:4px; background:rgba(255,255,255,0.1); padding:1px 6px; border-radius:10px; font-size:11px; }
+            .via-toolbar-row { display:flex; gap:6px; margin-top:6px; }
+            .via-search-input { flex:1; background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.1); border-radius:6px; color:#ccc; font-size:12px; padding:5px 8px; outline:none; }
+            .via-search-input:focus { border-color:#7C8DFF; }
+            .via-search-input::placeholder { color:#666; }
+            .via-sort-select { background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.1); border-radius:6px; color:#ccc; font-size:12px; padding:4px 6px; outline:none; cursor:pointer; }
 
-            .via-grid-wrapper { flex:1; overflow-y:auto; padding:4px; -webkit-overflow-scrolling:touch; display:flex; flex-direction:column; }
-            .via-grid { flex:1; display:grid; grid-template-columns:repeat(${CFG.gridColumns},1fr); grid-auto-rows:1fr; gap:6px; }
+            .via-grid-wrapper { flex:1; overflow:hidden; padding:4px; display:flex; flex-direction:column; }
+            .via-grid { flex:1; display:grid; grid-template-columns:repeat(${CFG.gridColumns},1fr); gap:6px; }
 
             .via-grid-item { position:relative; border-radius:8px; overflow:hidden; background:rgba(255,255,255,0.03); touch-action:manipulation; }
             .via-thumb { width:100%; height:100%; display:flex; align-items:center; justify-content:center; overflow:hidden; background:rgba(255,255,255,0.02); }
@@ -810,12 +1135,25 @@
             .via-footer { display:flex; gap:8px; padding:10px 12px; flex-shrink:0; border-top:1px solid rgba(255,255,255,0.05); background:rgba(0,0,0,0.2); }
 
             .via-btn-nav { flex:1; background:rgba(255,255,255,0.08); color:#ccc; padding:12px 8px; font-size:13px; border-radius:8px; border:none; cursor:pointer; transition:opacity .2s; }
+            .via-progress { display:flex; align-items:center; gap:8px; padding:4px 12px; flex-shrink:0; background:rgba(0,0,0,0.2); }
+            .via-progress-bar { flex:1; height:4px; background:rgba(255,255,255,0.1); border-radius:2px; overflow:hidden; }
+            .via-progress-fill { height:100%; width:0%; background:#7C8DFF; border-radius:2px; transition:width .15s; }
+            .via-progress-text { color:#aaa; font-size:11px; min-width:45px; text-align:right; }
             .via-btn-nav:active { opacity:.7; }
             .via-dl-badge { font-size:16px; margin-right:4px; }
 
             .via-grid-wrapper::-webkit-scrollbar { width:4px; }
             .via-grid-wrapper::-webkit-scrollbar-track { background:transparent; }
             .via-grid-wrapper::-webkit-scrollbar-thumb { background:rgba(255,255,255,0.2); border-radius:2px; }
+
+            .via-fs-viewer { position:fixed;top:0;left:0;right:0;bottom:0;z-index:999995;display:flex;align-items:center;justify-content:center;animation:viaFadeIn 0.2s ease; }
+            .via-fs-bg { position:absolute;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.92); }
+            .via-fs-img { position:relative;max-width:94%;max-height:88%;object-fit:contain;transition:transform 0.1s;user-select:none;-webkit-user-select:none; }
+            .via-fs-counter { position:absolute;top:12px;left:50%;transform:translateX(-50%);color:rgba(255,255,255,0.7);font-size:13px;background:rgba(0,0,0,0.5);padding:4px 14px;border-radius:14px; }
+            .via-fs-toolbar { position:absolute;bottom:24px;left:50%;transform:translateX(-50%);display:flex;gap:10px; }
+            .via-fs-btn { background:rgba(255,255,255,0.15);border:none;border-radius:20px;color:#fff;padding:8px 18px;font-size:14px;cursor:pointer;touch-action:manipulation; }
+            .via-fs-btn:active { opacity:.7; }
+            .via-fs-btn-close { background:rgba(255,80,80,0.3); }
 
             .via-toast { pointer-events:none; }
         `;
@@ -868,12 +1206,19 @@
         // 不创建浮动按钮，长按图片 → 看图模式
         // createFAB();
 
-        // 初始扫描
+        // 监听 popstate 路由变化（SPA 单页应用），自动重置图片列表
+        window.addEventListener('popstate', function() {
+            if (location.href !== pageUrl) {
+                pageUrl = location.href;
+                allImages = [];
+                selectedIds.clear();
+                downloadedIds.clear();
+            }
+        });
+
+        // 初始扫描（页加载完等 1s 等动态内容渲染，后续由 MutationObserver + 定时轮询接管）
         setTimeout(() => {
             scanImages();
-            // 延迟再扫 (给动态加载时间)
-            setTimeout(scanImages, 3000);
-            setTimeout(scanImages, 8000);
         }, 1000);
     }
 
@@ -885,5 +1230,5 @@
     }
 
     // 暴露到全局方便调试
-    window.__viaGallery = { scanImages, allImages, selectedIds, openPanel, closePanel };
+    window.__viaGallery = { scanImages, allImages, selectedIds, openPanel, closePanel, updateProgress, toast, hideToast };
 })();

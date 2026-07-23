@@ -1,8 +1,9 @@
-﻿package com.viaimgdloader55
+package com.viaimgdloader55
 
 import android.util.Log
 import android.webkit.WebView
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class TabState(
     val id: String,
@@ -18,12 +19,12 @@ data class TabState(
 
 class TabManager {
 
-    private val tabs = HashMap<String, TabState>()
+    private val tabs = ConcurrentHashMap<String, TabState>()
     private var activeTabId: String? = null
     private var currentTabIdCounter = 0
 
     val allTabs: Collection<TabState>
-        get() = tabs.values
+        get() = synchronized(tabs) { tabs.values.toList() }
 
     val activeTab: TabState?
         get() = activeTabId?.let { tabs[it] }
@@ -63,6 +64,12 @@ class TabManager {
     fun markDownloaded(tabId: String, url: String) {
         if (tabId.isNotEmpty()) {
             tabs[tabId]?.downloadedUrls?.add(url)
+            // 限制下载记录上限，防止无限增长
+            val urls = tabs[tabId]?.downloadedUrls
+            if (urls != null && urls.size > 500) {
+                val iter = urls.iterator()
+                repeat(100) { if (iter.hasNext()) { iter.next(); iter.remove() } }
+            }
         }
     }
 

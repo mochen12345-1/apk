@@ -201,7 +201,7 @@ class DownloadAdapter(
             actions.add {
                 try {
                     val path = record.filePath
-                    var treePath = "primary:Download/ImageDownloader"
+                    var treePath = "primary:Download/K40Browser"
                     if (path.endsWith("playlist.m3u8", ignoreCase = true)) {
                         val parent = File(path).parentFile?.absolutePath ?: ""
                         if (parent.startsWith("/storage/emulated/0/"))
@@ -221,8 +221,8 @@ class DownloadAdapter(
                                 val parent = File(fp).parentFile?.absolutePath ?: ""
                                 if (parent.startsWith("/storage/emulated/0/"))
                                     parent.removePrefix("/storage/emulated/0/")
-                                else "Download/ImageDownloader"
-                            } else "Download/ImageDownloader"
+                                else "Download/K40Browser"
+                            } else "Download/K40Browser"
                         }
                         val initialUri = android.provider.DocumentsContract.buildTreeDocumentUri(
                             "com.android.externalstorage.documents", "primary:$parentPath")

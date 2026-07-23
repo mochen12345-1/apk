@@ -15,6 +15,8 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ConcurrentHashMap
 
 enum class DownloadStatus(val value: Int) {
     DOWNLOADING(0),
@@ -44,7 +46,7 @@ class VideoDownloadManager(private val context: Context) {
         private const val TAG = "VideoDLManager"
         private const val PREFS_NAME = "video_downloads"
         private const val KEY_RECORDS = "records"
-        private const val VIDEO_DIR = "Download/ImageDownloader"
+        private const val VIDEO_DIR = "Download/K40Browser/Videos"
         private var instance: VideoDownloadManager? = null
 
         fun getInstance(context: Context): VideoDownloadManager {
@@ -56,9 +58,10 @@ class VideoDownloadManager(private val context: Context) {
     }
 
     private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val records = mutableListOf<DownloadRecord>()
-    private val activeJobs = mutableMapOf<String, Job>()
-    private var listeners = mutableListOf<DownloadListener>()
+    private val records = CopyOnWriteArrayList<DownloadRecord>()
+    private val recordsLock = Any()
+    private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val listeners = CopyOnWriteArrayList<DownloadListener>()
     var currentReferer: String = ""
 
     init {
@@ -142,11 +145,13 @@ class VideoDownloadManager(private val context: Context) {
                 downloadAndSave(record)
             } catch (e: Exception) {
                 Log.e(TAG, "Download failed", e)
-                val idx = records.indexOfFirst { it.id == id }
-                if (idx >= 0) {
-                    records[idx] = records[idx].copy(status = DownloadStatus.FAILED)
-                    saveRecords()
-                    notifyStatusChanged(records[idx])
+                synchronized(recordsLock) {
+                    val idx = records.indexOfFirst { it.id == id }
+                    if (idx >= 0) {
+                        records[idx] = records[idx].copy(status = DownloadStatus.FAILED)
+                        saveRecords()
+                        notifyStatusChanged(records[idx])
+                    }
                 }
             } finally {
                 activeJobs.remove(id)
@@ -241,22 +246,24 @@ class VideoDownloadManager(private val context: Context) {
         val savedPath = saveBytesToFile(bytes, fileName)
         Log.d(TAG, "saveBytesToFile result: $savedPath")
 
-        if (savedPath != null) {
-            val idx = records.indexOfFirst { it.id == id }
-            if (idx >= 0) {
-                records[idx] = records[idx].copy(
-                    status = DownloadStatus.COMPLETED,
-                    progress = 100,
-                    totalBytes = bytes.size.toLong(),
-                    downloadedBytes = bytes.size.toLong(),
-                    filePath = savedPath
-                )
-                saveRecords()
-                notifyStatusChanged(records[idx])
+        synchronized(recordsLock) {
+            if (savedPath != null) {
+                val idx = records.indexOfFirst { it.id == id }
+                if (idx >= 0) {
+                    records[idx] = records[idx].copy(
+                        status = DownloadStatus.COMPLETED,
+                        progress = 100,
+                        totalBytes = bytes.size.toLong(),
+                        downloadedBytes = bytes.size.toLong(),
+                        filePath = savedPath
+                    )
+                    saveRecords()
+                    notifyStatusChanged(records[idx])
+                }
+            } else {
+                Log.w(TAG, "saveBytesToFile returned null, download marked as failed")
+                markFailed(id, "保存文件失败")
             }
-        } else {
-            Log.w(TAG, "saveBytesToFile returned null, download marked as failed")
-            markFailed(id, "保存文件失败")
         }
     }
 
@@ -338,12 +345,12 @@ class VideoDownloadManager(private val context: Context) {
                 @Suppress("DEPRECATION")
                 val parent = android.os.Environment.getExternalStoragePublicDirectory(
                     android.os.Environment.DIRECTORY_DOWNLOADS)
-                dir = File(parent, "ImageDownloader/$folderName")
+                dir = File(parent, "K40Browser/$folderName")
             } else {
                 @Suppress("DEPRECATION")
                 val parent = android.os.Environment.getExternalStoragePublicDirectory(
                     android.os.Environment.DIRECTORY_DOWNLOADS)
-                dir = File(parent, "ImageDownloader/$folderName")
+                dir = File(parent, "K40Browser/$folderName")
             }
             dir.mkdirs()
             if (!dir.exists()) {
@@ -438,17 +445,19 @@ class VideoDownloadManager(private val context: Context) {
             val savedPath = playlistFile.absolutePath
             Log.d(TAG, "downloadM3u8: saved to folder $dir")
 
-            val idx = records.indexOfFirst { it.id == id }
-            if (idx >= 0) {
-                records[idx] = records[idx].copy(
-                    status = DownloadStatus.COMPLETED,
-                    progress = 100,
-                    totalBytes = 0,
-                    downloadedBytes = 0,
-                    filePath = savedPath
-                )
-                saveRecords()
-                notifyStatusChanged(records[idx])
+            synchronized(recordsLock) {
+                val idx = records.indexOfFirst { it.id == id }
+                if (idx >= 0) {
+                    records[idx] = records[idx].copy(
+                        status = DownloadStatus.COMPLETED,
+                        progress = 100,
+                        totalBytes = 0,
+                        downloadedBytes = 0,
+                        filePath = savedPath
+                    )
+                    saveRecords()
+                    notifyStatusChanged(records[idx])
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "m3u8 download error", e)
@@ -519,7 +528,7 @@ class VideoDownloadManager(private val context: Context) {
                 @Suppress("DEPRECATION")
                 val dir = android.os.Environment.getExternalStoragePublicDirectory(
                     android.os.Environment.DIRECTORY_DOWNLOADS)
-                val file = File(dir, "ImageDownloader/$fileName")
+                val file = File(dir, "K40Browser/$fileName")
                 file.parentFile?.mkdirs()
                 FileOutputStream(file).use { it.write(bytes) }
                 val savedPath = file.absolutePath
@@ -551,26 +560,30 @@ class VideoDownloadManager(private val context: Context) {
     }
 
     private fun updateProgress(id: String, progress: Int, totalBytes: Long, downloadedBytes: Long) {
-        val idx = records.indexOfFirst { it.id == id }
-        if (idx >= 0) {
-            records[idx] = records[idx].copy(
-                progress = progress,
-                totalBytes = totalBytes,
-                downloadedBytes = downloadedBytes
-            )
-            notifyProgress(records[idx])
+        synchronized(recordsLock) {
+            val idx = records.indexOfFirst { it.id == id }
+            if (idx >= 0) {
+                records[idx] = records[idx].copy(
+                    progress = progress,
+                    totalBytes = totalBytes,
+                    downloadedBytes = downloadedBytes
+                )
+                notifyProgress(records[idx])
+            }
         }
     }
 
     private fun markFailed(id: String, error: String) {
-        val idx = records.indexOfFirst { it.id == id }
-        if (idx >= 0) {
-            records[idx] = records[idx].copy(
-                status = DownloadStatus.FAILED,
-                progress = 0
-            )
-            saveRecords()
-            notifyStatusChanged(records[idx])
+        synchronized(recordsLock) {
+            val idx = records.indexOfFirst { it.id == id }
+            if (idx >= 0) {
+                records[idx] = records[idx].copy(
+                    status = DownloadStatus.FAILED,
+                    progress = 0
+                )
+                saveRecords()
+                notifyStatusChanged(records[idx])
+            }
         }
     }
 
@@ -589,7 +602,8 @@ class VideoDownloadManager(private val context: Context) {
             val json = prefs.getString(KEY_RECORDS, null) ?: return
             val arr = JSONArray(json)
             records.clear()
-            for (i in 0 until arr.length()) {
+            val limit = minOf(arr.length(), 50) // 限制最多 50 条，防止启动时大 JSON 解析卡顿
+            for (i in 0 until limit) {
                 val obj = arr.getJSONObject(i)
                 records.add(DownloadRecord(
                     id = obj.getString("id"),

@@ -320,6 +320,23 @@
 
         </FrameLayout>
 
+        <FrameLayout
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1">
+
+            <ImageButton
+                android:id="@+id/btnGallery"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:src="@drawable/ic_tab"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="看图"
+                android:tint="#7C8DFF"
+                android:scaleType="center" />
+
+        </FrameLayout>
+
         <Button
             android:id="@+id/btnBookmark"
             android:layout_width="0dp"
